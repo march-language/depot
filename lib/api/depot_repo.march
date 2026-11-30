@@ -23,38 +23,38 @@ mod Depot.Repo do
 
 needs IO.Clock
 needs IO.Mut
+needs IO.Random
 
 -- ---------------------------------------------------------------------------
 -- Private helpers
 -- ---------------------------------------------------------------------------
 
 -- Get or create the Vault table for a schema's table name.
-pfn ensure_table(schema) do
-  let table_name = Depot.Schema.table(schema)
-  match Vault.whereis(table_name) do
-    Some(t) -> t
-    None    -> Vault.new(table_name)
-  end
+-- A named Vault needs a concrete element type, so a row is stored as its
+-- (field, value) entries (Gate values are all strings) and turned back into
+-- a record on the way out (see to_record).
+pfn ensure_table(schema) : Vault(List((String, String))) do
+  Authority.must(Vault.open(Depot.Schema.table(schema)))
 end
 
 -- Get or create the Vault table that tracks a schema's row-id list.
 -- Kept separate from ensure_table's records table: Vault handles are typed
 -- `Vault(v)` and cannot mix a List(String) of ids with the actual record
 -- values under the same table.
-pfn ensure_ids_table(schema) do
-  let table_name = Depot.Schema.table(schema) ++ ":ids"
-  match Vault.whereis(table_name) do
-    Some(t) -> t
-    None    -> Vault.new(table_name)
-  end
+pfn ensure_ids_table(schema) : Vault(List(String)) do
+  Authority.must(Vault.open(Depot.Schema.table(schema) ++ ":ids"))
 end
 
 -- Build a record from an assoc list of (field, value) pairs,
 -- injecting the primary key.
-pfn build_record(schema, merged_entries, id) do
+pfn build_entries(schema, merged_entries, id) do
   let pk = Depot.Schema.primary_key(schema)
-  let with_pk = Cons((pk, id), merged_entries)
-  record_from_list(with_pk)
+  Cons((pk, id), merged_entries)
+end
+
+-- Turn stored (field, value) entries back into a record.
+pfn to_record(entries) do
+  record_from_list(entries)
 end
 
 -- Check if a record matches all clauses (record of field=value).
@@ -77,23 +77,24 @@ end
 -- Key under which the IDs list is stored in a table.
 pfn ids_key() do "__depot_ids__" end
 
--- Retrieve the list of IDs from the ids table (or empty if none stored yet).
+-- Retrieve the list of IDs from the ids table (or empty if none stored yet),
+-- newest first. add_id appends, so the stored list is oldest first.
 pfn get_ids(ids_table) do
   match Vault.get(ids_table, ids_key()) do
-    Some(ids) -> ids
+    Some(ids) -> List.reverse(ids)
     None      -> Nil
   end
 end
 
--- Append an ID to the tracked list.
+-- Append an ID to the tracked list (push_capped appends under the table's
+-- lock, so concurrent inserts cannot drop each other's id; max 0 keeps all).
 pfn add_id(ids_table, id) do
-  Vault.set(ids_table, ids_key(), Cons(id, get_ids(ids_table)))
+  Vault.push_capped(ids_table, ids_key(), id, 0)
 end
 
 -- Remove an ID from the tracked list.
 pfn remove_id(ids_table, id) do
-  let new_ids = filter_ids(get_ids(ids_table), id, Nil)
-  Vault.set(ids_table, ids_key(), new_ids)
+  Vault.update(ids_table, ids_key(), fn ids -> filter_ids(ids, id, Nil))
 end
 
 pfn filter_ids(ids, target, acc) do
@@ -151,11 +152,11 @@ fn insert(schema, gate) do
   if Depot.Gate.is_valid(gate) do
     let table = ensure_table(schema)
     let merged = Depot.Gate.apply_changes(gate)
-    let id = to_string(uuid_v7())
-    let record = build_record(schema, merged, id)
-    Vault.set(table, id, record)
+    let id = UUID.to_string(Authority.must(UUID.v7()))
+    let entries = build_entries(schema, merged, id)
+    Vault.set(table, id, entries)
     add_id(ensure_ids_table(schema), id)
-    Ok(record)
+    Ok(to_record(entries))
   else
     Err(gate)
   end
@@ -183,9 +184,9 @@ fn update(schema, gate) do
     match pk_entry do
       Some((_, id)) ->
         let merged = Depot.Gate.apply_changes(gate)
-        let record = build_record(schema, merged, id)
-        Vault.set(table, id, record)
-        Ok(record)
+        let entries = build_entries(schema, merged, id)
+        Vault.set(table, id, entries)
+        Ok(to_record(entries))
       None -> Err(Depot.Gate.add_error(gate, pk, "primary key not found in base"))
     end
   else
@@ -233,7 +234,7 @@ pfn all_from_ids(schema, table, ids, acc) do
   Nil -> List.reverse(acc)
   Cons(id, rest) ->
     match Vault.get(table, id ++ "") do
-      Some(row) -> all_from_ids(schema, table, rest, Cons(row, acc))
+      Some(row) -> all_from_ids(schema, table, rest, Cons(to_record(row), acc))
       None      -> all_from_ids(schema, table, rest, acc)
     end
   end
@@ -246,7 +247,10 @@ Get a single record by primary key. Returns Some(record) or None.
 """
 fn get(schema, id) do
   let table = ensure_table(schema)
-  Vault.get(table, id)
+  match Vault.get(table, id) do
+    Some(row) -> Some(to_record(row))
+    None -> None
+  end
 end
 
 doc """
@@ -260,7 +264,7 @@ Get a single record by primary key. Returns Err if not found.
 fn get_bang(schema, id) do
   let table = ensure_table(schema)
   match Vault.get(table, id) do
-    Some(row) -> Ok(row)
+    Some(row) -> Ok(to_record(row))
     None -> Err("Depot.Repo.get_bang: record not found for id " ++ to_string(id))
   end
 end

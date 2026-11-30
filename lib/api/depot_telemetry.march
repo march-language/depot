@@ -56,11 +56,8 @@ type QueryEvent = QueryEvent(QueryEventFields)
 pfn registry_name() do "__depot_telemetry__" end
 
 -- Get or create the handler-registry Vault table.
-pfn registry() do
-  match Vault.whereis(registry_name()) do
-    Some(t) -> t
-    None    -> Vault.new(registry_name())
-  end
+pfn registry() : Vault(QueryEvent -> ()) do
+  Authority.must(Vault.open(registry_name()))
 end
 
 -- ---------------------------------------------------------------------------

@@ -6,26 +6,46 @@ mod TestDriver do
 needs Ffi
 needs IO.Foreign
 needs IO.NetConnect
+needs IO.NetListen
 needs IO.Random
 
 import Connection
 import Db
 
+-- A connected loopback Socket, so a ConnState can be built without a live
+-- PostgreSQL (ConnState holds a Socket since March 0.8.0).
+fn loopback_socket() do
+  match Authority.must(Socket.listen(0)) do
+  Err(e) -> panic("listen: " ++ Socket.error_message(e))
+  Ok(l) ->
+    match Socket.local_port(l) do
+    Err(e) -> panic("local_port: " ++ Socket.error_message(e))
+    Ok(port) ->
+      match Authority.must(Socket.connect("127.0.0.1", port)) do
+      Err(e) -> panic("connect: " ++ Socket.error_message(e))
+      Ok(s) ->
+        let _ = Socket.close_listener(l)
+        s
+      end
+    end
+  end
+end
+
 -- Construct a fake ConnState record to exercise the wrapper without a live DB.
 fn fake_conn() do
-  { fd: 42, pid: 1, secret_key: 0, parameters: Map.empty() }
+  { sock: loopback_socket(), pid: 42, secret_key: 0, parameters: Map.empty() }
 end
 
 test "from_postgres wraps a ConnState in PostgresConn" do
   let conn = Db.from_postgres(fake_conn())
   match conn do
-  PostgresConn(c) -> assert c.fd == 42
+  PostgresConn(c) -> assert c.pid == 42
   end
 end
 
-test "conn_key returns the fd as a string" do
+test "conn_key identifies a postgres connection by backend pid and secret key" do
   let conn = Db.from_postgres(fake_conn())
-  assert Db.conn_key(conn) == "42"
+  assert Db.conn_key(conn) == "pg:42:0"
 end
 
 end -- mod TestDriver

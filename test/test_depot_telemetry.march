@@ -14,21 +14,14 @@ needs IO.Mut
 
 -- ---- Per-test "was invoked" marker ---------------------------------------
 
-fn marker(name) do
-  let t = match Vault.whereis(name) do
-    Some(t) -> t
-    None    -> Vault.new(name)
-  end
+fn marker(name) : Vault(List(String)) do
+  let t : Vault(List(String)) = Authority.must(Vault.open(name))
   Vault.set(t, "hits", Nil)
   t
 end
 
 fn mark(m, tag) do
-  let cur = match Vault.get(m, "hits") do
-    Some(xs) -> xs
-    None     -> Nil
-  end
-  Vault.set(m, "hits", Cons(tag, cur))
+  Vault.update(m, "hits", fn cur -> Cons(tag, cur))
 end
 
 fn hit_count(m) do

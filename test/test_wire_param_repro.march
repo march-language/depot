@@ -32,8 +32,8 @@ pfn one_insert(i) do
   Err(e)  -> Err("connect: " ++ e)
   Ok(raw) -> do
     let db   = Db.from_postgres(raw)
-    let id   = Crypto.random_hex(16)
-    let hash = Crypto.hash_password("password")   -- long; random salt -> varied content each call
+    let id   = Authority.must(Crypto.random_hex(16))
+    let hash = Authority.must(Crypto.hash_password("password"))   -- long; random salt -> varied content each call
     let r = Db.exec(db,
       "INSERT INTO rc_repro (id, username, email, password_hash) VALUES ($1, $2, $3, $4)",
       [ParamText(id),
@@ -64,7 +64,7 @@ end
 
 test "wire_param: 100 create_user-shaped INSERTs neither corrupt nor crash" do
   match Connection.connect(cfg()) do
-  Err(e) -> println("SKIP (no Postgres at the configured DB): " ++ e)
+  Err(e) -> Authority.ignore(println("SKIP (no Postgres at the configured DB): " ++ e))
   Ok(raw) -> do
     let db = Db.from_postgres(raw)
     let _  = Db.exec(db, "DROP TABLE IF EXISTS rc_repro", Nil)

@@ -232,12 +232,12 @@ end
 --- Connects a new connection if the idle list is empty and the pool has capacity.
 --- Returns `Ok(DbConn)` or `Err(String)` if no connection is available.
 ---
---- Uses actor_call (synchronous) via task_spawn so the caller blocks until
+--- Uses actor_call (synchronous) via Task.async so the caller blocks until
 --- the pool actor processes the request.  `Checkout(0)` passes typechecking
 --- (Checkout is 1-arg from the handler definition); the runtime reads only
 --- the tag and discards all fields, injecting reply_to itself as field[0].
 fn checkout(pool) do
-  let t = task_spawn(fn _ ->
+  let t = Authority.must(Task.async(fn () ->
     match actor_call(pool, Checkout(0), 5000) do
     Err(e) -> Err("pool actor: " ++ e)
     Ok(maybe_conn) ->
@@ -246,7 +246,7 @@ fn checkout(pool) do
       Some(conn) -> Ok(conn)
       end
     end
-  )
+  ))
   task_await_unwrap(t)
 end
 
