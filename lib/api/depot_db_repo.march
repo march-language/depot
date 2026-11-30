@@ -54,18 +54,12 @@ import Env
 
 -- ── Vault tables ─────────────────────────────────────────────────────────────
 
-pfn sqlite_table() do
-  match Vault.whereis("depot.dbrepo.sqlite") do
-  Some(t) -> t
-  None    -> Vault.new("depot.dbrepo.sqlite")
-  end
+pfn sqlite_table() : Vault(DbConn) do
+  Authority.must(Vault.open("depot.dbrepo.sqlite"))
 end
 
-pfn pool_table() do
-  match Vault.whereis("depot.dbrepo.pool") do
-  Some(t) -> t
-  None    -> Vault.new("depot.dbrepo.pool")
-  end
+pfn pool_table() : Vault(Pid(PoolState)) do
+  Authority.must(Vault.open("depot.dbrepo.pool"))
 end
 
 -- ── Startup helpers ───────────────────────────────────────────────────────────
@@ -104,8 +98,10 @@ end
 --- Start a named repo, reading the URL from an environment variable.
 --- Falls back to default_url if the environment variable is not set.
 fn start_from_env(name, env_var, default_url) do
-  let url = Env.get(env_var, default_url)
-  start(name, url)
+  match Env.get(env_var, default_url) do
+  Ok(url)      -> start(name, url)
+  Err(refused) -> Err("Depot.DbRepo.start_from_env: " ++ Authority.describe(refused))
+  end
 end
 
 -- ── Public API — connection lease ─────────────────────────────────────────────

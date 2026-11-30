@@ -58,7 +58,7 @@ end
 
 --- State of an established PostgreSQL connection.
 type ConnState = {
-  fd         : Int,
+  sock       : Socket,
   pid        : Int,
   secret_key : Int,
   parameters : Map(String, String)
@@ -83,8 +83,11 @@ fn md5_password(password, user, salt) do
   "md5" ++ outer
 end
 
-pfn send_msg(fd, msg) do
-  tcp_send_all(fd, Bytes.to_string(encode(msg)))
+pfn send_msg(sock, msg) do
+  match Socket.write(sock, Bytes.to_string(encode(msg))) do
+  Ok(_)  -> Ok(())
+  Err(e) -> Err(Socket.error_message(e))
+  end
 end
 
 -- ---- SCRAM-SHA-256 helpers ----
@@ -192,7 +195,7 @@ end
 
 -- ---- SCRAM-SHA-256 authentication ----
 
-pfn authenticate_scram(fd, cfg, mechanisms) do
+pfn authenticate_scram(sock, cfg, mechanisms) do
   -- Verify SCRAM-SHA-256 is offered
   fn has_scram(mechs) do
     match mechs do
@@ -201,14 +204,14 @@ pfn authenticate_scram(fd, cfg, mechanisms) do
     end
   end
   if has_scram(mechanisms) do
-    let nonce          = base64_encode(random_bytes(18))
+    let nonce          = base64_encode(Authority.must(Crypto.random_bytes(18)))
     let user           = cfg.user
     let client_first   = scram_client_first_msg(user, nonce)
     let client_first_bare = scram_client_first_bare(user, nonce)
-    match send_msg(fd, SASLInitialResponse("SCRAM-SHA-256", Bytes.from_string(client_first))) do
+    match send_msg(sock, SASLInitialResponse("SCRAM-SHA-256", Bytes.from_string(client_first))) do
     Err(e) -> Err("scram send initial: " ++ e)
     Ok(_)  ->
-      match recv_msg(fd) do
+      match recv_msg(sock) do
       Err(e) -> Err(e)
       Ok(AuthSASLContinue(server_bytes)) -> do
         let server_first  = Bytes.to_string(server_bytes)
@@ -229,17 +232,17 @@ pfn authenticate_scram(fd, cfg, mechanisms) do
           scram_compute_proof(pw, salt_b64, iterations, client_first_bare,
                               server_first, client_final_no_proof)
         let client_final = client_final_no_proof ++ ",p=" ++ proof
-        match send_msg(fd, SASLResponse(Bytes.from_string(client_final))) do
+        match send_msg(sock, SASLResponse(Bytes.from_string(client_final))) do
         Err(e) -> Err("scram send response: " ++ e)
         Ok(_)  ->
-          match recv_msg(fd) do
+          match recv_msg(sock) do
           Err(e)                -> Err(e)
           Ok(AuthSASLFinal(server_final_bytes)) -> do
             let server_final = Bytes.to_string(server_final_bytes)
             let sfinal_fields = scram_parse_server_first(server_final)
             let server_sig_b64 = lookup_field(sfinal_fields, "v")
             if server_sig_b64 == expected_server_sig do
-              match recv_msg(fd) do
+              match recv_msg(sock) do
               Ok(AuthOk) -> Ok(())
               Ok(ErrorResponse(fields)) -> Err("auth failed: " ++ fields.message)
               Ok(_)  -> Err("unexpected message after SASL final")
@@ -267,15 +270,15 @@ end
 
 -- ---- Auth exchange ----
 
-pfn authenticate(fd, cfg, auth_msg) do
+pfn authenticate(sock, cfg, auth_msg) do
   match auth_msg do
   AuthOk -> Ok(())
   AuthMD5(salt) -> do
     let pw = Option.unwrap_or(cfg.password, "")
-    match send_msg(fd, PasswordMessage(md5_password(pw, cfg.user, salt))) do
+    match send_msg(sock, PasswordMessage(md5_password(pw, cfg.user, salt))) do
     Err(e) -> Err("send password: " ++ e)
     Ok(_)  ->
-      match recv_msg(fd) do
+      match recv_msg(sock) do
       Err(e)                    -> Err(e)
       Ok(AuthOk)                -> Ok(())
       Ok(ErrorResponse(fields)) -> Err("auth failed: " ++ fields.message)
@@ -284,7 +287,7 @@ pfn authenticate(fd, cfg, auth_msg) do
     end
   end
   AuthSASL(mechanisms) ->
-    authenticate_scram(fd, cfg, mechanisms)
+    authenticate_scram(sock, cfg, mechanisms)
   ErrorResponse(fields) ->
     Err("server rejected connection: " ++ fields.message)
   _ ->
@@ -294,17 +297,17 @@ end
 
 -- ---- Startup drain ----
 
-pfn drain_startup(fd, params, pid, secret) do
-  match recv_msg(fd) do
+pfn drain_startup(sock, params, pid, secret) do
+  match recv_msg(sock) do
   Err(e) -> Err(e)
   Ok(ParameterStatus(name, value)) ->
-    drain_startup(fd, Map.insert(params, name, value, str_lt), pid, secret)
+    drain_startup(sock, Map.insert(params, name, value, str_lt), pid, secret)
   Ok(BackendKeyData(p, s)) ->
-    drain_startup(fd, params, p, s)
+    drain_startup(sock, params, p, s)
   Ok(NoticeResponse(_)) ->
-    drain_startup(fd, params, pid, secret)
+    drain_startup(sock, params, pid, secret)
   Ok(ReadyForQuery(_)) ->
-    Ok({ fd: fd, pid: pid, secret_key: secret, parameters: params })
+    Ok({ sock: sock, pid: pid, secret_key: secret, parameters: params })
   Ok(ErrorResponse(fields)) ->
     Err("startup error: " ++ fields.message)
   Ok(_) ->
@@ -314,16 +317,16 @@ end
 
 -- ---- Public API ----
 
-pfn connect_finish(fd, cfg, auth_msg) do
-  match authenticate(fd, cfg, auth_msg) do
+pfn connect_finish(sock, cfg, auth_msg) do
+  match authenticate(sock, cfg, auth_msg) do
   Err(e) -> do
-    tcp_close(fd)
+    let _ = Socket.close(sock)
     Err(e)
   end
   Ok(_) ->
-    match drain_startup(fd, Map.empty(), 0, 0) do
+    match drain_startup(sock, Map.empty(), 0, 0) do
     Err(e) -> do
-      tcp_close(fd)
+      let _ = Socket.close(sock)
       Err(e)
     end
     Ok(conn) -> Ok(conn)
@@ -331,20 +334,20 @@ pfn connect_finish(fd, cfg, auth_msg) do
   end
 end
 
-pfn connect_after_tcp(fd, cfg) do
-  match send_msg(fd, Startup(startup_params(cfg))) do
+pfn connect_after_tcp(sock, cfg) do
+  match send_msg(sock, Startup(startup_params(cfg))) do
   Err(e) -> do
-    tcp_close(fd)
+    let _ = Socket.close(sock)
     Err("send startup: " ++ e)
   end
   Ok(_) ->
-    match recv_msg(fd) do
+    match recv_msg(sock) do
     Err(e) -> do
-      tcp_close(fd)
+      let _ = Socket.close(sock)
       Err(e)
     end
     Ok(auth_msg) ->
-      connect_finish(fd, cfg, auth_msg)
+      connect_finish(sock, cfg, auth_msg)
     end
   end
 end
@@ -353,17 +356,18 @@ end
 ---
 --- Returns `Ok(ConnState)` on success or `Err(String)` on failure.
 fn connect(cfg) do
-  match tcp_connect(cfg.host, cfg.port) do
-  Err(e) -> Err("tcp_connect " ++ cfg.host ++ ": " ++ e)
-  Ok(fd) -> connect_after_tcp(fd, cfg)
+  match Socket.connect(cfg.host, cfg.port) do
+  Err(refused) -> Err("tcp_connect " ++ cfg.host ++ ": " ++ Authority.describe(refused))
+  Ok(Err(e))   -> Err("tcp_connect " ++ cfg.host ++ ": " ++ Socket.error_message(e))
+  Ok(Ok(sock)) -> connect_after_tcp(sock, cfg)
   end
 end
 
 --- Sends a Terminate message and closes the TCP connection.
 fn close(conn) do
-  match send_msg(conn.fd, Terminate) do
-  _ -> tcp_close(conn.fd)
-  end
+  let _ = send_msg(conn.sock, Terminate)
+  let _ = Socket.close(conn.sock)
+  ()
 end
 
 -- ---- Simple query ----
@@ -430,50 +434,50 @@ end
 --- Returns `Ok({ columns, rows, tag })` on success, `Err(String)` on failure.
 --- Use for one-shot statements (e.g. pinging with "SELECT 1").
 fn simple_query(conn, sql) do
-  match send_msg(conn.fd, SimpleQuery(sql)) do
+  match send_msg(conn.sock, SimpleQuery(sql)) do
   Err(e) -> Err("simple_query send: " ++ e)
-  Ok(_)  -> sq_recv(conn.fd, Nil, Nil, "")
+  Ok(_)  -> sq_recv(conn.sock, Nil, Nil, "")
   end
 end
 
 -- ---- Extended query (parameterized) ----
 
-pfn ep_send_all(fd, msgs) do
+pfn ep_send_all(sock, msgs) do
   match msgs do
   Nil -> Ok(())
   Cons(msg, rest) ->
-    match send_msg(fd, msg) do
+    match send_msg(sock, msg) do
     Err(e) -> Err(e)
-    Ok(_)  -> ep_send_all(fd, rest)
+    Ok(_)  -> ep_send_all(sock, rest)
     end
   end
 end
 
-pfn ep_recv(fd, columns, rows, tag) do
-  match recv_msg(fd) do
+pfn ep_recv(sock, columns, rows, tag) do
+  match recv_msg(sock) do
   Err(e) -> Err(e)
   Ok(msg) ->
     match msg do
     RowDescription(fields) ->
-      ep_recv(fd, sq_map_field_names(fields, Nil), Nil, tag)
+      ep_recv(sock, sq_map_field_names(fields, Nil), Nil, tag)
     DataRow(cells) ->
-      ep_recv(fd, columns, Cons(sq_row_to_strings(cells), rows), tag)
+      ep_recv(sock, columns, Cons(sq_row_to_strings(cells), rows), tag)
     CommandComplete(t) ->
-      ep_recv(fd, columns, rows, t)
+      ep_recv(sock, columns, rows, t)
     EmptyQueryResponse ->
-      ep_recv(fd, columns, rows, "")
+      ep_recv(sock, columns, rows, "")
     ErrorResponse(fields) ->
-      sq_drain_error(fd, fields.message)
+      sq_drain_error(sock, fields.message)
     NoticeResponse(_) ->
-      ep_recv(fd, columns, rows, tag)
+      ep_recv(sock, columns, rows, tag)
     ParseComplete ->
-      ep_recv(fd, columns, rows, tag)
+      ep_recv(sock, columns, rows, tag)
     BindComplete ->
-      ep_recv(fd, columns, rows, tag)
+      ep_recv(sock, columns, rows, tag)
     ReadyForQuery(_) ->
       Ok({ columns: columns, rows: List.reverse(rows), tag: tag })
     _ ->
-      ep_recv(fd, columns, rows, tag)
+      ep_recv(sock, columns, rows, tag)
     end
   end
 end
@@ -493,9 +497,9 @@ fn exec_prepared(conn, sql, params) do
     Execute("", 0),
     Sync
   ]
-  match ep_send_all(conn.fd, msgs) do
+  match ep_send_all(conn.sock, msgs) do
   Err(e) -> Err("exec_prepared send: " ++ e)
-  Ok(_)  -> ep_recv(conn.fd, Nil, Nil, "")
+  Ok(_)  -> ep_recv(conn.sock, Nil, Nil, "")
   end
 end
 

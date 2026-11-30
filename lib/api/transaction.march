@@ -27,11 +27,8 @@ needs IO.Spawn
 
 -- ---- Depth tracking (keyed by conn_key) ----
 
-pfn depth_table() do
-  match Vault.whereis("depot.transaction.depth") do
-    Some(t) -> t
-    None    -> Vault.new("depot.transaction.depth")
-  end
+pfn depth_table() : Vault(Int) do
+  Authority.must(Vault.open("depot.transaction.depth"))
 end
 
 pfn current_depth(conn) do

@@ -33,28 +33,22 @@ needs IO.Mut
 -- Private helpers
 -- ---------------------------------------------------------------------------
 
--- Get or create the sandbox state Vault table.
+-- One table's checkpoint: Depot.Repo keeps a schema's rows in the named
+-- table (each row stored as its (field, value) entries) and its id list in
+-- "<name>:ids". A named Vault has a fixed element type, so the two halves
+-- are snapshotted separately.
+type TableSnapshot = TableSnapshot(String, List((String, List((String, String)))), List((String, List(String))))
+
+-- Get or create the sandbox state Vault tables.
 -- Vault table handles are typed `Vault(v)` and cannot mix value types
 -- within one table, so the sandbox state (a Bool flag + a List of
 -- snapshots) is split into two tables.
-pfn sandbox_bool_vault() do
-  match Vault.whereis("__depot_test_sandbox_bool__") do
-    Some(t) -> t
-    None ->
-      let t = Vault.new("__depot_test_sandbox_bool__")
-      Vault.set(t, "active", false)
-      t
-  end
+pfn sandbox_bool_vault() : Vault(Bool) do
+  Authority.must(Vault.open("__depot_test_sandbox_bool__"))
 end
 
-pfn sandbox_snapshots_vault() do
-  match Vault.whereis("__depot_test_sandbox_snapshots__") do
-    Some(t) -> t
-    None ->
-      let t = Vault.new("__depot_test_sandbox_snapshots__")
-      Vault.set(t, "snapshots", Nil)
-      t
-  end
+pfn sandbox_snapshots_vault() : Vault(List(TableSnapshot)) do
+  Authority.must(Vault.open("__depot_test_sandbox_snapshots__"))
 end
 
 pfn is_active() do
@@ -63,6 +57,24 @@ pfn is_active() do
     Some(true) -> true
     _ -> false
   end
+end
+
+-- The rows table and the id-list table Depot.Repo keeps for `name`, if
+-- they exist yet.
+pfn find_rows_table(name) : Option(Vault(List((String, String)))) do
+  Authority.must(Vault.whereis(name))
+end
+
+pfn find_ids_table(name) : Option(Vault(List(String))) do
+  Authority.must(Vault.whereis(name ++ ":ids"))
+end
+
+pfn open_rows_table(name) : Vault(List((String, String))) do
+  Authority.must(Vault.open(name))
+end
+
+pfn open_ids_table(name) : Vault(List(String)) do
+  Authority.must(Vault.open(name ++ ":ids"))
 end
 
 -- Snapshot a Vault table: returns list of (key, value) pairs.
@@ -82,13 +94,19 @@ pfn snapshot_entry(tbl, k) do
   end
 end
 
-fn snapshot_table(table_name) do
-  match Vault.whereis(table_name) do
+pfn snapshot_of(found) do
+  match found do
     None -> Nil
     Some(tbl) ->
       let ks = Vault.keys(tbl)
       List.filter_map(ks, fn k -> snapshot_entry(tbl, k))
   end
+end
+
+fn snapshot_table(table_name) do
+  TableSnapshot(table_name,
+                snapshot_of(find_rows_table(table_name)),
+                snapshot_of(find_ids_table(table_name)))
 end
 
 -- Drop all keys from a Vault table.
@@ -111,14 +129,15 @@ pfn restore_entries(tbl, snapshot) do
   end
 end
 
-pfn restore_table(table_name, snapshot) do
-  match Vault.whereis(table_name) do
+-- Make `found` (the table, if it exists) hold exactly `snapshot`. A table
+-- that does not exist is created (via `open_it`) only when the snapshot has
+-- entries to put back.
+pfn restore_into(found, snapshot, open_it) do
+  match found do
     None -> do
       match snapshot do
         Nil -> ()
-        _ ->
-          let tbl = Vault.new(table_name)
-          restore_entries(tbl, snapshot)
+        _ -> restore_entries(open_it(), snapshot)
       end
     end
     Some(tbl) -> do
@@ -129,12 +148,20 @@ pfn restore_table(table_name, snapshot) do
   end
 end
 
--- Apply rollback to each (table_name, snapshot) pair.
+pfn restore_table(snap) do
+  match snap do
+    TableSnapshot(name, rows, ids) ->
+      restore_into(find_rows_table(name), rows, fn () -> open_rows_table(name))
+      restore_into(find_ids_table(name), ids, fn () -> open_ids_table(name))
+  end
+end
+
+-- Apply rollback to each table snapshot.
 pfn rollback_all(snaps) do
   match snaps do
     Nil -> ()
-    Cons((tbl_name, snap), rest) ->
-      restore_table(tbl_name, snap)
+    Cons(snap, rest) ->
+      restore_table(snap)
       rollback_all(rest)
   end
 end
@@ -167,12 +194,9 @@ fn checkout(tables) do
   let t = sandbox_snapshots_vault()
   if is_active() do
     -- Depot.Repo tracks each schema's id list in a separate "<name>:ids"
-    -- Vault table (typed Vault(v) handles can't mix ids with records), so
-    -- snapshot that table alongside each records table or rollback would
-    -- restore rows while leaving a stale id list behind.
-    let all_tables = List.flat_map(tables, fn tbl_name ->
-      [tbl_name, tbl_name ++ ":ids"])
-    let snaps = List.map(all_tables, fn tbl_name -> (tbl_name, snapshot_table(tbl_name)))
+    -- Vault table, so snapshot_table checkpoints it alongside the records
+    -- table or rollback would restore rows while leaving a stale id list.
+    let snaps = List.map(tables, snapshot_table)
     Vault.set(t, "snapshots", snaps)
     ()
   else

@@ -6,6 +6,7 @@ mod TestPool do
 needs Ffi
 needs IO.Foreign
 needs IO.NetConnect
+needs IO.NetListen
 needs IO.Random
 needs IO.Spawn
 
@@ -20,6 +21,25 @@ fn make_conn_config(host, port, user, db) do
 end
 
 -- ---- Tests ----
+
+-- A connected loopback Socket, so a ConnState can be built without a live
+-- PostgreSQL (ConnState holds a Socket since March 0.8.0).
+fn loopback_socket() do
+  match Authority.must(Socket.listen(0)) do
+  Err(e) -> panic("listen: " ++ Socket.error_message(e))
+  Ok(l) ->
+    match Socket.local_port(l) do
+    Err(e) -> panic("local_port: " ++ Socket.error_message(e))
+    Ok(port) ->
+      match Authority.must(Socket.connect("127.0.0.1", port)) do
+      Err(e) -> panic("connect: " ++ Socket.error_message(e))
+      Ok(s) ->
+        let _ = Socket.close_listener(l)
+        s
+      end
+    end
+  end
+end
 
 test "default pool config" do
   let cc = make_conn_config("127.0.0.1", 5432, "alice", "mydb")
@@ -93,10 +113,10 @@ end
 test "DbConn is the checkout type (structural)" do
   -- Pool now vends DbConn. Verify from_postgres produces a value that
   -- roundtrips through the DbConn tag — no live connection needed.
-  let raw = { fd: 7, pid: 0, secret_key: 0, parameters: Map.empty() }
+  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty() }
   let conn = Db.from_postgres(raw)
   match conn do
-  PostgresConn(c) -> assert c.fd == 7
+  PostgresConn(c) -> assert c.pid == 7
   end
 end
 

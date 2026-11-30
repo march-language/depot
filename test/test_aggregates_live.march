@@ -11,6 +11,7 @@ needs IO.Console
 needs IO.Mut
 needs IO.Clock
 needs IO.Process
+needs IO.NetListen
 
 import Connection
 import Db

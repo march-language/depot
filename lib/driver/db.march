@@ -55,7 +55,7 @@ end
 --- Used by Depot.Transaction to track savepoint nesting depth.
 fn conn_key(conn) do
   match conn do
-  PostgresConn(c) -> int_to_string(c.fd)
+  PostgresConn(c) -> "pg:" ++ int_to_string(c.pid) ++ ":" ++ int_to_string(c.secret_key)
   SqliteConn(s)   -> s.key
   end
 end

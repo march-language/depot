@@ -9,6 +9,27 @@
 mod CmdDepot do
 
 needs IO.Console
+needs IO.Clock
+needs IO.FileRead
+needs IO.FileWrite
+needs IO.Process
+
+-- ---- Host operations ----
+-- Checked capability operations return an outer Result(_, CapError) on
+-- March 0.8.0. These wrappers stop on a refusal (the task cannot do its job
+-- without the authority) and keep the operation's own result.
+
+pfn must(r) do Authority.must(r) end
+
+pfn file_exists(path) : Bool do must(File.exists(path)) end
+
+pfn dir_exists(path) : Bool do must(Dir.exists(path)) end
+
+pfn read_file(path) do must(File.read(path)) end
+
+pfn write_out(s : String) : () do must(IO.write(s)) end
+
+pfn now() : Int do must(DateTime.now()) end
 
 -- ---- Constants ----
 
@@ -19,9 +40,9 @@ pfn log_file() do Path.join(log_dir(), "migrations.log") end
 -- ---- Migration log — flat file of applied version timestamps ----
 
 pfn read_applied() do
-  if !File.exists(log_file()) do []
+  if !file_exists(log_file()) do []
   else
-    match File.read(log_file()) do
+    match read_file(log_file()) do
     Err(_)       -> []
     Ok(content)  -> parse_versions(String.split(content, "\n"), [])
     end
@@ -51,7 +72,7 @@ pfn record_applied(version) do
 end
 
 pfn remove_applied(version) do
-  if File.exists(log_file()) do
+  if file_exists(log_file()) do
     let applied   = read_applied()
     let remaining = filter_out(applied, version)
     let content   = build_version_lines(remaining, "")
@@ -87,9 +108,9 @@ type MigFile = { version: Int, name: String, path: String }
 
 --- Discover all migration files, sorted by version ascending.
 pfn discover_migrations() : List(MigFile) do
-  if !Dir.exists(migration_dir()) do []
+  if !dir_exists(migration_dir()) do []
   else
-    match Dir.list(migration_dir()) do
+    match must(Dir.list(migration_dir())) do
     Err(_)    -> []
     Ok(names) -> do
       let paths = prepend_dir(names, migration_dir())
@@ -165,7 +186,7 @@ end
 
 --- Scan for the first "mod <Name> do" line and return the module name.
 pfn extract_module_name(path) do
-  match File.read(path) do
+  match read_file(path) do
   Err(_)      -> None
   Ok(content) -> find_module_line(String.split(content, "\n"))
   end
@@ -204,18 +225,18 @@ pfn run_migration(m : MigFile, fn_name : String) : Result((), String) do
   None ->
     Err("cannot find module declaration in " ++ m.path)
   Some(mod_name) ->
-    match File.read(m.path) do
+    match read_file(m.path) do
     Err(_) ->
       Err("cannot read migration file: " ++ m.path)
     Ok(mig_content) -> do
       let runner  = build_runner_source(mig_content, mod_name, fn_name)
-      let ts      = int_to_string(DateTime.now())
+      let ts      = int_to_string(now())
       let tmp     = Path.join("/tmp", "forge_migration_" ++ ts ++ ".march")
-      match File.write(tmp, runner) do
+      match must(File.write(tmp, runner)) do
       Err(_) ->
         Err("cannot write runner file: " ++ tmp)
       Ok(_) ->
-        let result = Process.run("march", [tmp])
+        let result = must(Process.run("march", [tmp]))
         let _ = File.delete(tmp)
         match result do
         Err(msg) ->
@@ -223,8 +244,8 @@ pfn run_migration(m : MigFile, fn_name : String) : Result((), String) do
         Ok(proc) -> do
           let out = Process.stdout(proc)
           let err = Process.stderr(proc)
-          if !String.is_empty(out) do print(out) else () end
-          if !String.is_empty(err) do print(err) else () end
+          if !String.is_empty(out) do write_out(out) else () end
+          if !String.is_empty(err) do write_out(err) else () end
           if Process.ok(proc) do Ok(())
           else
             Err("migration " ++ int_to_string(m.version) ++ " (" ++ m.name ++ ") " ++ fn_name ++ "() failed with exit code " ++ int_to_string(Process.exit_code(proc)))
@@ -353,7 +374,7 @@ pfn run_pending_up(pending : List(MigFile)) : Result((), String) do
   match pending do
   Nil           -> Ok(())
   Cons(m, rest) -> do
-    print("  * migrating " ++ int_to_string(m.version) ++ "_" ++ m.name ++ "... ")
+    write_out("  * migrating " ++ int_to_string(m.version) ++ "_" ++ m.name ++ "... ")
     match run_migration(m, "up") do
     Err(msg) -> do
       println("FAILED")
@@ -380,7 +401,7 @@ pfn run_rollback_list(versions : List(Int), all : List(MigFile)) : Result((), St
       run_rollback_list(v_rest, all)
     end
     Some(m) -> do
-      print("  * rolling back " ++ int_to_string(m.version) ++ "_" ++ m.name ++ "... ")
+      write_out("  * rolling back " ++ int_to_string(m.version) ++ "_" ++ m.name ++ "... ")
       match run_migration(m, "down") do
       Err(msg) -> do
         println("FAILED")
@@ -508,7 +529,7 @@ end
 --- forge depot gen migration <name> — generate a timestamped migration stub.
 fn gen_migration(name) do
   let _ = Dir.mkdir_p(migration_dir())
-  let timestamp  = DateTime.now()
+  let timestamp  = now()
   let snake_name = String.to_lowercase(name)
   let filename   = int_to_string(timestamp) ++ "_" ++ snake_name ++ ".march"
   let filepath   = Path.join(migration_dir(), filename)
@@ -536,7 +557,7 @@ fn gen_migration(name) do
     ++ "  " ++ int_to_string(timestamp) ++ "\n"
     ++ "end\n\n"
     ++ "end\n"
-  match File.write(filepath, content) do
+  match must(File.write(filepath, content)) do
   Err(_) -> Err("cannot write migration file: " ++ filepath)
   Ok(_)  -> do
     println("* creating " ++ filepath)

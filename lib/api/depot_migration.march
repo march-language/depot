@@ -49,35 +49,21 @@ end
 -- separate tables on purpose. A Vault handle is `Vault(v)`, phantom in the type
 -- of the values it holds, so one table cannot hold both — see the typed-handle
 -- rules in the March typechecker (`demote_vault_handle_vars`).
-pfn ensure_log_vault() do
-  match Vault.whereis("depot_migrations_log") do
-    Some(t) -> t
-    None ->
-      let t = Vault.new("depot_migrations_log")
-      Vault.set(t, "log", Nil)
-      t
-  end
+pfn ensure_log_vault() : Vault(List(String)) do
+  Authority.must(Vault.open("depot_migrations_log"))
 end
 
 -- Ensure the applied-migration-versions table exists.
-pfn ensure_versions_vault() do
-  match Vault.whereis("depot_migrations_versions") do
-    Some(t) -> t
-    None ->
-      let t = Vault.new("depot_migrations_versions")
-      Vault.set(t, "versions", Nil)
-      t
-  end
+pfn ensure_versions_vault() : Vault(List(Int)) do
+  Authority.must(Vault.open("depot_migrations_versions"))
 end
 
 -- Append SQL to the migration log and return the SQL string.
 pfn log_sql(sql) do
   let t = ensure_log_vault()
-  let current = match Vault.get(t, "log") do
-    Some(lst) -> lst
-    None -> Nil
-  end
-  Vault.set(t, "log", Cons(sql, current))
+  -- put_new + update appends atomically: two writers cannot lose an entry.
+  let _ = Vault.put_new(t, "log", Nil)
+  Vault.update(t, "log", fn current -> Cons(sql, current))
   sql
 end
 
@@ -489,11 +475,8 @@ Record a migration version as applied.
 """
 fn record_migration(version) do
   let t = ensure_versions_vault()
-  let current = match Vault.get(t, "versions") do
-    Some(lst) -> lst
-    None -> Nil
-  end
-  Vault.set(t, "versions", Cons(version, current))
+  let _ = Vault.put_new(t, "versions", Nil)
+  Vault.update(t, "versions", fn current -> Cons(version, current))
   let sql = "INSERT INTO \"schema_migrations\" (\"version\", \"inserted_at\") VALUES (" ++ int_to_string(version) ++ ", NOW())"
   log_sql(sql)
 end

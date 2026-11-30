@@ -11,6 +11,7 @@ mod TestRepoTransaction do
 needs Ffi
 needs IO.Foreign
 needs IO.NetConnect
+needs IO.NetListen
 needs IO.Random
 needs IO.Spawn
 needs IO.Mut
@@ -50,6 +51,25 @@ pfn row_count(conn) do
         _ -> "?"
       end
     Err(_) -> "err"
+  end
+end
+
+-- A connected loopback Socket, so a ConnState can be built without a live
+-- PostgreSQL (ConnState holds a Socket since March 0.8.0).
+fn loopback_socket() do
+  match Authority.must(Socket.listen(0)) do
+  Err(e) -> panic("listen: " ++ Socket.error_message(e))
+  Ok(l) ->
+    match Socket.local_port(l) do
+    Err(e) -> panic("local_port: " ++ Socket.error_message(e))
+    Ok(port) ->
+      match Authority.must(Socket.connect("127.0.0.1", port)) do
+      Err(e) -> panic("connect: " ++ Socket.error_message(e))
+      Ok(s) ->
+        let _ = Socket.close_listener(l)
+        s
+      end
+    end
   end
 end
 
@@ -136,7 +156,7 @@ test "run rolls back when callback panics" do
 end
 
 test "Transaction.run accepts DbConn (structural)" do
-  let raw = { fd: 99, pid: 0, secret_key: 0, parameters: Map.empty() }
+  let raw = { sock: loopback_socket(), pid: 99, secret_key: 0, parameters: Map.empty() }
   let conn = Db.from_postgres(raw)
   -- Partial application confirms the type signature at compile time.
   -- (Don't actually call it — there's no live DB in this test.)

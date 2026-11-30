@@ -224,13 +224,13 @@ end
 
 -- ---- Socket receive ----
 
---- Reads one complete backend message from a TCP file descriptor.
+--- Reads one complete backend message from a TCP socket.
 ---
 --- Reads the 5-byte header (type + length), then the payload,
 --- and decodes the result.
-fn recv_msg(fd) do
-  match tcp_recv_exact(fd, 5) do
-  Err(e)     -> Err("recv header: " ++ e)
+fn recv_msg(sock) do
+  match Socket.recv_exact(sock, 5) do
+  Err(e)     -> Err("recv header: " ++ Socket.error_message(e))
   Ok(header) -> do
     let type_byte   = Bytes.get(header, 0)
     let msg_len     = read_i32(header, 1)
@@ -241,8 +241,8 @@ fn recv_msg(fd) do
       if payload_len == 0 do
         decode(type_byte, Bytes.empty())
       else
-        match tcp_recv_exact(fd, payload_len) do
-        Err(e)      -> Err("recv payload: " ++ e)
+        match Socket.recv_exact(sock, payload_len) do
+        Err(e)      -> Err("recv payload: " ++ Socket.error_message(e))
         Ok(payload) -> decode(type_byte, payload)
         end
       end

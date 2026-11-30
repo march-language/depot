@@ -6,11 +6,31 @@ mod TestSqliteCompile do
 needs Ffi
 needs IO.Foreign
 needs IO.NetConnect
+needs IO.NetListen
 needs IO.Random
 
 import Sqlite
 import Db
 import Map
+
+-- A connected loopback Socket, so a ConnState can be built without a live
+-- PostgreSQL (ConnState holds a Socket since March 0.8.0).
+fn loopback_socket() do
+  match Authority.must(Socket.listen(0)) do
+  Err(e) -> panic("listen: " ++ Socket.error_message(e))
+  Ok(l) ->
+    match Socket.local_port(l) do
+    Err(e) -> panic("local_port: " ++ Socket.error_message(e))
+    Ok(port) ->
+      match Authority.must(Socket.connect("127.0.0.1", port)) do
+      Err(e) -> panic("connect: " ++ Socket.error_message(e))
+      Ok(s) ->
+        let _ = Socket.close_listener(l)
+        s
+      end
+    end
+  end
+end
 
 test "replace_placeholders: no params returns sql unchanged" do
   assert Sqlite.replace_placeholders("SELECT * FROM users") == "SELECT * FROM users"
@@ -29,7 +49,7 @@ test "replace_placeholders: multi-digit $10 becomes ?" do
 end
 
 test "Db.dialect: postgres conn returns postgres" do
-  let raw = { fd: 7, pid: 1, secret_key: 0, parameters: Map.empty() }
+  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty() }
   let conn = Db.from_postgres(raw)
   assert Db.dialect(conn) == "postgres"
 end
