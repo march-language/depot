@@ -77,18 +77,19 @@ end
 -- Key under which the IDs list is stored in a table.
 pfn ids_key() do "__depot_ids__" end
 
--- Retrieve the list of IDs from the ids table (or empty if none stored yet).
+-- Retrieve the list of IDs from the ids table (or empty if none stored yet),
+-- newest first. add_id appends, so the stored list is oldest first.
 pfn get_ids(ids_table) do
   match Vault.get(ids_table, ids_key()) do
-    Some(ids) -> ids
+    Some(ids) -> List.reverse(ids)
     None      -> Nil
   end
 end
 
--- Append an ID to the tracked list.
+-- Append an ID to the tracked list (push_capped appends under the table's
+-- lock, so concurrent inserts cannot drop each other's id; max 0 keeps all).
 pfn add_id(ids_table, id) do
-  let _ = Vault.put_new(ids_table, ids_key(), Nil)
-  Vault.update(ids_table, ids_key(), fn ids -> Cons(id, ids))
+  Vault.push_capped(ids_table, ids_key(), id, 0)
 end
 
 -- Remove an ID from the tracked list.

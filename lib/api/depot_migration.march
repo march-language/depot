@@ -60,10 +60,9 @@ end
 
 -- Append SQL to the migration log and return the SQL string.
 pfn log_sql(sql) do
-  let t = ensure_log_vault()
-  -- put_new + update appends atomically: two writers cannot lose an entry.
-  let _ = Vault.put_new(t, "log", Nil)
-  Vault.update(t, "log", fn current -> Cons(sql, current))
+  -- push_capped appends (newest at the tail) under the table's lock, so two
+  -- writers cannot lose an entry; max 0 keeps everything.
+  Vault.push_capped(ensure_log_vault(), "log", sql, 0)
   sql
 end
 
@@ -474,9 +473,7 @@ Record a migration version as applied.
     Depot.Migration.record_migration(20240101120000)
 """
 fn record_migration(version) do
-  let t = ensure_versions_vault()
-  let _ = Vault.put_new(t, "versions", Nil)
-  Vault.update(t, "versions", fn current -> Cons(version, current))
+  Vault.push_capped(ensure_versions_vault(), "versions", version, 0)
   let sql = "INSERT INTO \"schema_migrations\" (\"version\", \"inserted_at\") VALUES (" ++ int_to_string(version) ++ ", NOW())"
   log_sql(sql)
 end
@@ -489,7 +486,8 @@ Return the list of applied migration versions.
 fn applied_migrations() do
   let t = ensure_versions_vault()
   match Vault.get(t, "versions") do
-    Some(lst) -> lst
+    -- Stored oldest first (push_capped appends); callers get newest first.
+    Some(lst) -> reverse_ints(lst, Nil)
     None -> Nil
   end
 end
@@ -523,15 +521,8 @@ pfn drain_log() do
     None      -> Nil
   end
   Vault.set(t, "log", Nil)
-  -- log_sql prepends; reverse so callers see statements in issue order.
-  reverse_strings(current, Nil)
-end
-
-pfn reverse_strings(xs, acc) do
-  match xs do
-    Nil -> acc
-    Cons(h, t) -> reverse_strings(t, Cons(h, acc))
-  end
+  -- log_sql appends, so this is already issue order.
+  current
 end
 
 pfn reverse_ints(xs, acc) do
