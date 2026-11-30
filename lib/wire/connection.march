@@ -195,6 +195,16 @@ end
 
 -- ---- SCRAM-SHA-256 authentication ----
 
+-- A fresh client nonce: two random (CSPRNG) v4 UUIDs, 244 random bits, as
+-- printable characters with no ',' (RFC 5802 §5.1). Not Crypto.random_bytes:
+-- a project that depends on depot can define its own `Crypto` module (bastion
+-- does), and that module then shadows the stdlib one inside depot too.
+pfn client_nonce() do
+  let a = UUID.to_string(Authority.must(UUID.v4()))
+  let b = UUID.to_string(Authority.must(UUID.v4()))
+  a ++ b
+end
+
 pfn authenticate_scram(sock, cfg, mechanisms) do
   -- Verify SCRAM-SHA-256 is offered
   fn has_scram(mechs) do
@@ -204,7 +214,7 @@ pfn authenticate_scram(sock, cfg, mechanisms) do
     end
   end
   if has_scram(mechanisms) do
-    let nonce          = base64_encode(Authority.must(Crypto.random_bytes(18)))
+    let nonce          = client_nonce()
     let user           = cfg.user
     let client_first   = scram_client_first_msg(user, nonce)
     let client_first_bare = scram_client_first_bare(user, nonce)
