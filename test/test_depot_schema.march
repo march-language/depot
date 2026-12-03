@@ -207,7 +207,7 @@ describe "record introspection builtins" do
     let entries = record_entries(r)
     assert List.length(entries) == 2
     assert List.member(entries, ("name", "Alice"))
-    assert List.member(entries, ("age", 30))
+    assert List.member(record_entries(r), ("age", 30))
   end
 
   test "record_get returns Some for existing key" do

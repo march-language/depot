@@ -193,11 +193,11 @@ pfn join_strings(lst, sep) do
   String.join(lst, sep)
 end
 
--- Build a "USING <method> " clause fragment from an opts_entries alist,
--- or "" if no `using` option was supplied. Shared by create_index and
+-- Build a "USING <method> " clause fragment from an opts record, or ""
+-- if no `using` option was supplied. Shared by create_index and
 -- create_index_expr to avoid duplicating this match.
-pfn using_clause(opts_entries) do
-  match alist_get_opt(opts_entries, "using") do
+pfn using_clause(opts) do
+  match record_get(opts, "using") do
     Some(m) -> "USING " ++ to_string(m) ++ " "
     None -> ""
   end
@@ -330,16 +330,21 @@ a GIN index over a real `tsvector`-typed column with
 See `Depot.Query.ts_match`'s doc comment for the full contract.
 """
 fn create_index(table, columns, opts) do
-  let opts_entries = record_entries(opts)
-  let is_unique = alist_get(opts_entries, "unique", false)
-  let idx_name = match alist_get_opt(opts_entries, "name") do
+  -- record_get per field, not one record_entries alist: since March 0.9.0 a
+  -- let bound to a call is not generalized, so reading the Bool `unique`
+  -- from a shared alist would type the String `name` and `using` as Bool.
+  let is_unique = match record_get(opts, "unique") do
+    Some(u) -> u
+    None -> false
+  end
+  let idx_name = match record_get(opts, "name") do
     Some(n) -> to_string(n)
     None ->
       let col_part = join_strings(columns, "_")
       table ++ "_" ++ col_part ++ "_index"
   end
   let unique_str = if is_unique do "UNIQUE " else "" end
-  let using_str = using_clause(opts_entries)
+  let using_str = using_clause(opts)
   let col_list = join_strings(List.map(columns, fn c -> "\"" ++ to_string(c) ++ "\""), ", ")
   let sql = "CREATE " ++ unique_str ++ "INDEX \"" ++ idx_name ++ "\" ON \"" ++ table ++ "\" " ++ using_str ++ "(" ++ col_list ++ ")"
   log_sql(sql)
@@ -373,14 +378,19 @@ opts is a record with optional fields:
     Depot.Migration.create_index_expr("articles", "to_tsvector('english', body)", { using: "gin", name: "articles_body_gin" })
 """
 fn create_index_expr(table, index_expr, opts) do
-  let opts_entries = record_entries(opts)
-  let is_unique = alist_get(opts_entries, "unique", false)
-  let idx_name = match alist_get_opt(opts_entries, "name") do
+  -- record_get per field, not one record_entries alist: since March 0.9.0 a
+  -- let bound to a call is not generalized, so reading the Bool `unique`
+  -- from a shared alist would type the String `name` and `using` as Bool.
+  let is_unique = match record_get(opts, "unique") do
+    Some(u) -> u
+    None -> false
+  end
+  let idx_name = match record_get(opts, "name") do
     Some(n) -> to_string(n)
     None -> table ++ "_expr_index"
   end
   let unique_str = if is_unique do "UNIQUE " else "" end
-  let using_str = using_clause(opts_entries)
+  let using_str = using_clause(opts)
   let sql = "CREATE " ++ unique_str ++ "INDEX \"" ++ idx_name ++ "\" ON \"" ++ table ++ "\" " ++ using_str ++ "(" ++ to_string(index_expr) ++ ")"
   log_sql(sql)
 end

@@ -36,6 +36,13 @@ test "create_index with custom name" do
   assert String.contains(sql, "\"idx_email\"") == true
 end
 
+test "create_index reads a Bool and String options from the same record" do
+  let sql = Depot.Migration.create_index("users", ["email"], { unique: true, name: "idx_email", using: "btree" })
+  assert String.contains(sql, "UNIQUE") == true
+  assert String.contains(sql, "\"idx_email\"") == true
+  assert String.contains(sql, "USING btree") == true
+end
+
 test "create_index_simple generates basic index" do
   let sql = Depot.Migration.create_index_simple("users", ["name", "email"])
   assert String.contains(sql, "\"users_name_email_index\"") == true

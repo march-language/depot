@@ -95,6 +95,10 @@ jobs:
       # turn depot's CI red with nothing to fix on depot's side. Bump this
       # pin deliberately when picking up new march changes.
       #
+      # 2026-12-03: march main at 97f4642 (every 0.9.0 change merged) until the
+      # v0.9.0 tag exists; set back to v0.9.0 before merging. .march-version
+      # already names v0.9.0.
+      #
       # 2026-11-30: moved from v0.7.0 to the v0.8.0 release tag, matching
       # .march-version (checked capability results, typed named Vaults).
       #
@@ -112,7 +116,7 @@ jobs:
       - name: Set up March
         uses: march-language/setup-march@main
         with:
-          march-version: v0.8.0
+          march-version: 97f46420729cbac426a3cb3b330da3e2f893ce3c
 
       # Use the toolchain setup-march just built from source (at the pin above),
       # not the release .march-version names. The release binaries are
@@ -130,7 +134,7 @@ jobs:
         run: forge build
 
       # Run the compiled test binary. Native tests link fine now (1342 pass on
-      # v0.8.0, as on v0.7.0). The interpreter path (MARCH_TEST_INTERPRETER=1)
+      # v0.8.0, as on v0.7.0, and on march main for 0.9.0). The interpreter path (MARCH_TEST_INTERPRETER=1)
       # was not usable on v0.7.0: it also runs march's own stdlib doctests in every test file,
       # and the Vault/Config ones share state across files, so ~340 stdlib
       # doctests fail from the second file on with nothing wrong in depot.
