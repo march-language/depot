@@ -163,6 +163,13 @@ actor Pool do
       checked_out: state.checked_out - 1 }
   end
 
+  -- A checked-out connection the caller closed instead of returning (it
+  -- broke, or a callback panicked mid-use). The next checkout that finds
+  -- the idle list empty connects a new one.
+  on Discarded() do
+    { state with checked_out: state.checked_out - 1 }
+  end
+
   -- Pings all idle connections and replenishes to min_size.
   on PoolPing() do
     let healthy  = ping_conns(state.idle, Nil)
@@ -257,17 +264,69 @@ fn checkin(pool, conn) do
   send(pool, Checkin(conn))
 end
 
+--- Closes a checked-out connection instead of returning it to the pool,
+--- for one that is broken or in an unknown state.
+fn discard(pool, conn) do
+  let _ = Db.close(conn)
+  send(pool, Discarded())
+end
+
 --- Executes a callback with a pooled connection, checking it back in afterwards.
 ---
 --- Returns `Ok(result)` on success or `Err(reason)` if checkout fails.
+---
+--- If the callback panics, the connection is closed (whatever it was doing
+--- is unfinished) and the panic is raised again. Without this every panic
+--- kept a connection checked out for ever, and after `max_size` of them no
+--- checkout could succeed.
 fn with_conn(pool, callback) do
   match checkout(pool) do
   Ok(conn) -> do
-    let result = callback(conn)
-    let _ = checkin(pool, conn)
-    Ok(result)
+    -- __try_call_val, not __try_call: the callback's result may be a heap
+    -- value, which only the value-carrying variant preserves.
+    match __try_call_val(fn _ -> callback(conn)) do
+    Ok(result) -> do
+      let _ = checkin(pool, conn)
+      Ok(result)
+    end
+    Err(msg) -> do
+      let _ = discard(pool, conn)
+      panic(msg)
+    end
+    end
   end
   Err(reason) -> Err(reason)
+  end
+end
+
+--- Like `with_conn`, for a callback that returns a `Result(a, String)`.
+---
+--- When the callback returns `Err`, the connection may be the reason (the
+--- server restarted, the socket broke), so it is pinged before going back
+--- to the pool and closed if the ping fails. Otherwise it would stay idle
+--- and fail every request it was handed. The ping costs one round trip on
+--- the error path only. A checkout failure comes back as `Err(reason)`.
+fn with_conn_result(pool, callback) do
+  match checkout(pool) do
+  Err(reason) -> Err(reason)
+  Ok(conn) ->
+    match __try_call_val(fn _ -> callback(conn)) do
+    Err(msg) -> do
+      let _ = discard(pool, conn)
+      panic(msg)
+    end
+    Ok(Ok(v)) -> do
+      let _ = checkin(pool, conn)
+      Ok(v)
+    end
+    Ok(Err(e)) -> do
+      let _ = match Db.ping(conn) do
+        Ok(_)  -> checkin(pool, conn)
+        Err(_) -> discard(pool, conn)
+        end
+      Err(e)
+    end
+    end
   end
 end
 

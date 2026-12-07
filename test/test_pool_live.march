@@ -1,0 +1,121 @@
+-- test/test_pool_live.march
+-- Pool against a live PostgreSQL: 127.0.0.1:5432, database `depot_test`,
+-- a `postgres` user that trusts local connections (as test_live_postgres).
+--
+-- Covers what the unit tests in test_pool.march can't: the stats counters,
+-- a callback that panics, and a connection that breaks while checked out.
+
+mod TestPoolLive do
+
+needs IO.NetConnect
+needs IO.NetListen
+needs IO.Random
+needs IO.Spawn
+
+import Connection
+import Db
+import Pool
+
+fn live_pool(min, max) do
+  Pool.start({
+    min_size: min,
+    max_size: max,
+    idle_timeout_ms: 300000,
+    connect_timeout_ms: 5000,
+    conn_config: default_config("postgres", "depot_test")
+  })
+end
+
+-- Pool.stats reads the actor's state directly, while PoolInit, Checkin and
+-- Discarded are async sends: wait (up to 2 s) for them to land.
+fn settled(pool, idle, active, tries) do
+  let s = Pool.stats(pool)
+  if s.idle_count == idle && s.active_count == active do true
+  else if tries == 0 do false
+  else do
+    let _ = sleep_ms(10)
+    settled(pool, idle, active, tries - 1)
+  end
+  end
+  end
+end
+
+fn select_one(db) do
+  match Db.query(db, "SELECT 1") do
+  Ok(_) -> true
+  Err(_) -> false
+  end
+end
+
+-- The connection's backend pid, to tell connections apart.
+fn backend_pid(db) do
+  match Db.query(db, "SELECT pg_backend_pid()") do
+  Ok(r) ->
+    match r.rows do
+    Cons(Cons(Some(s), Nil), Nil) -> Option.unwrap_or(string_to_int(s), 0)
+    _ -> 0
+    end
+  Err(_) -> 0
+  end
+end
+
+test "stats count idle and checked-out connections" do
+  let pool = live_pool(2, 4)
+  assert settled(pool, 2, 0, 200)
+  let inside = Pool.with_conn(pool, fn db ->
+    let s = Pool.stats(pool)
+    s.idle_count == 1 && s.active_count == 1 && select_one(db)
+  )
+  assert inside == Ok(true)
+  assert settled(pool, 2, 0, 200)
+  let _ = Pool.shutdown(pool)
+  assert true
+end
+
+test "a panicking callback does not leak its connection" do
+  let pool = live_pool(1, 1)
+  -- max_size 1: before the fix the first panic kept the only connection
+  -- checked out for ever and every later checkout failed.
+  let r = __try_call_val(fn _ -> Pool.with_conn(pool, fn _db -> panic("boom")))
+  assert Result.is_err(r)
+  assert settled(pool, 0, 0, 200)
+  let again = Pool.with_conn(pool, fn db -> select_one(db))
+  assert again == Ok(true)
+  let _ = Pool.shutdown(pool)
+  assert true
+end
+
+test "with_conn_result drops a connection that broke" do
+  let pool = live_pool(1, 2)
+  let first = Pool.with_conn(pool, fn db -> backend_pid(db))
+  let pid1 = Result.unwrap_or(first, 0)
+  assert pid1 > 0
+  -- The callback kills its own backend, so the connection is dead when the
+  -- callback returns Err.
+  let r = Pool.with_conn_result(pool, fn db ->
+    let _ = Db.query(db, "SELECT pg_terminate_backend(pg_backend_pid())")
+    Err("killed")
+  )
+  assert r == Err("killed")
+  assert settled(pool, 0, 0, 200)
+  -- The next checkout connects afresh instead of reusing the dead one.
+  let next = Pool.with_conn_result(pool, fn db -> Ok(backend_pid(db)))
+  let pid2 = Result.unwrap_or(next, 0)
+  assert pid2 > 0
+  assert pid2 != pid1
+  let _ = Pool.shutdown(pool)
+  assert true
+end
+
+test "with_conn_result keeps a healthy connection after an Err" do
+  let pool = live_pool(1, 2)
+  let pid1 = Result.unwrap_or(Pool.with_conn(pool, fn db -> backend_pid(db)), 0)
+  let r = Pool.with_conn_result(pool, fn _db -> Err("not found"))
+  assert r == Err("not found")
+  let pid2 = Result.unwrap_or(Pool.with_conn(pool, fn db -> backend_pid(db)), 0)
+  assert pid1 == pid2
+  let _ = Pool.shutdown(pool)
+  assert true
+end
+
+end
