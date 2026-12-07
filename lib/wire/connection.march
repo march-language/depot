@@ -452,14 +452,23 @@ end
 
 -- ---- Extended query (parameterized) ----
 
+--- Encodes `msgs` back to back into one buffer: the bytes a pipelined batch
+--- puts on the wire, in order.
+fn encode_batch(msgs) do
+  String.join(List.map(msgs, fn m -> Bytes.to_string(encode(m))), "")
+end
+
+-- Sends a pipelined batch (Parse/Bind/Describe/Execute/Sync) in ONE write.
+-- One write per message cost ~40 ms per query on Linux: with Nagle on, every
+-- write after the first waited for the server's ACK of the first, and the
+-- server delays that ACK (it is still waiting for the rest of the request, so
+-- it has nothing to send it with). Measured against Postgres 18: 42.7 ms per
+-- query as five writes, 0.33 ms as one. macOS loopback ACKs at once and never
+-- showed it.
 pfn ep_send_all(sock, msgs) do
-  match msgs do
-  Nil -> Ok(())
-  Cons(msg, rest) ->
-    match send_msg(sock, msg) do
-    Err(e) -> Err(e)
-    Ok(_)  -> ep_send_all(sock, rest)
-    end
+  match Socket.write(sock, encode_batch(msgs)) do
+  Ok(_)  -> Ok(())
+  Err(e) -> Err(Socket.error_message(e))
   end
 end
 

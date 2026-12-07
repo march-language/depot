@@ -7,6 +7,8 @@ needs IO.NetConnect
 needs IO.Random
 
 import Connection
+import Message
+import Encode
 
 test "default_config" do
   let cfg = default_config("alice", "mydb")
@@ -42,6 +44,22 @@ end
 test "full_config no password" do
   let cfg = full_config("localhost", 5432, "u", "d", None)
   match cfg.password do | None -> () | Some(_) -> assert false end
+end
+
+-- exec_prepared sends its whole batch in one write (see ep_send_all): the
+-- buffer must be every message's encoding, back to back, in order.
+test "encode_batch is the messages' encodings in order" do
+  let msgs = [Parse("", "SELECT 1", Nil), Bind("", "", Nil), Describe(DescribePortal("")), Execute("", 0), Sync]
+  let batch = encode_batch(msgs)
+  let parts = List.map(msgs, fn m -> Bytes.to_string(Encode.encode(m)))
+  assert batch == String.join(parts, "")
+  assert String.byte_size(batch) == List.fold_left(parts, 0, fn (acc, p) -> acc + String.byte_size(p))
+  assert String.starts_with(batch, "P")
+  assert String.ends_with(batch, Bytes.to_string(Encode.encode(Sync)))
+end
+
+test "encode_batch of nothing is empty" do
+  assert encode_batch(Nil) == ""
 end
 
 end -- mod TestConnection
