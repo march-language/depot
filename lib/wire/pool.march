@@ -3,308 +3,388 @@
 
 mod Pool do
 
-import Connection
-import Db
-import Depot.Query
+  import Connection
+  import Db
+  import Depot.Query
 
-needs IO.NetConnect
-needs IO.Random
-needs IO.Spawn
+  needs IO.NetConnect
+  needs IO.Random
+  needs IO.Spawn
 
--- ---- Pool types ----
+  -- ---- Pool types ----
 
---- Configuration for a PostgreSQL connection pool.
-type PoolConfig = {
-  min_size           : Int,
-  max_size           : Int,
-  idle_timeout_ms    : Int,
-  connect_timeout_ms : Int,
-  conn_config        : ConnConfig
-}
+  --- Configuration for a PostgreSQL connection pool.
+  type PoolConfig = {
+    min_size : Int,
+    max_size : Int,
+    idle_timeout_ms : Int,
+    connect_timeout_ms : Int,
+    conn_config : ConnConfig
+  }
 
---- Returns a default PoolConfig with 5 min / 20 max connections.
----
---- march> (default_pool_config({ host:"127.0.0.1", port:5432, user:"u", database:"d", password:None })).min_size
---- 5
----
---- march> (default_pool_config({ host:"127.0.0.1", port:5432, user:"u", database:"d", password:None })).max_size
---- 20
-fn default_pool_config(conn_cfg) do
-  { min_size: 5, max_size: 20, idle_timeout_ms: 300000,
-    connect_timeout_ms: 5000, conn_config: conn_cfg }
-end
+  --- Returns a default PoolConfig with 5 min / 20 max connections.
+  ---
+  --- march> (default_pool_config({ host:"127.0.0.1", port:5432, user:"u", database:"d", password:None })).min_size
+  --- 5
+  ---
+  --- march> (default_pool_config({ host:"127.0.0.1", port:5432, user:"u", database:"d", password:None })).max_size
+  --- 20
+  fn default_pool_config(conn_cfg) do
+    {
+      min_size: 5,
+      max_size: 20,
+      idle_timeout_ms: 300000,
+      connect_timeout_ms: 5000,
+      conn_config: conn_cfg
+    }
+  end
 
---- Statistics snapshot of a running pool.
-type PoolStats = {
-  idle_count    : Int,
-  active_count  : Int,
-  waiting_count : Int,
-  total_size    : Int
-}
+  --- Statistics snapshot of a running pool.
+  type PoolStats = {
+    idle_count : Int,
+    active_count : Int,
+    waiting_count : Int,
+    total_size : Int
+  }
 
--- ---- Pool actor helper pfns ----
+  -- ---- Pool actor helper pfns ----
 
-fn list_len(lst) do
-  fn go(rem, acc) do
-    match rem do
+  fn list_len(lst) do
+    fn go(rem, acc) do
+      match rem do
+      Nil -> acc
+      Cons(_, rest) -> go(rest, acc + 1)
+      end
+    end
+    go(lst, 0)
+  end
+
+  fn rev_conns_acc(lst, acc) do
+    match lst do
     Nil -> acc
-    Cons(_, rest) -> go(rest, acc + 1)
+    Cons(x, rest) -> rev_conns_acc(rest, Cons(x, acc))
     end
   end
-  go(lst, 0)
-end
 
-fn rev_conns_acc(lst, acc) do
-  match lst do
-  Nil -> acc
-  Cons(x, rest) -> rev_conns_acc(rest, Cons(x, acc))
-  end
-end
-
-fn warm_up(conn_cfg, target, acc, count) do
-  if count >= target do acc
-  else
-    match Connection.connect(conn_cfg) do
-    Ok(conn) -> warm_up(conn_cfg, target, Cons(Db.from_postgres(conn), acc), count + 1)
-    Err(_)   -> warm_up(conn_cfg, target, acc, count + 1)
+  fn warm_up(conn_cfg, target, acc, count) do
+    if count >= target do
+      acc
+    else
+      match Connection.connect(conn_cfg) do
+      Ok(conn) -> warm_up(conn_cfg, target, Cons(Db.from_postgres(conn), acc), count + 1)
+      Err(_) -> warm_up(conn_cfg, target, acc, count + 1)
+      end
     end
   end
-end
 
-fn ping_conns(conns, acc) do
-  match conns do
-  Nil -> rev_conns_acc(acc, Nil)
-  Cons(conn, rest) ->
-    match Db.ping(conn) do
-    Ok(_)  -> ping_conns(rest, Cons(conn, acc))
-    Err(_) -> do
+  fn ping_conns(conns, acc) do
+    match conns do
+    Nil -> rev_conns_acc(acc, [])
+    Cons(conn, rest) -> do
+      match Db.ping(conn) do
+      Ok(_) -> ping_conns(rest, Cons(conn, acc))
+      Err(_) -> do
+        let _ = Db.close(conn)
+        ping_conns(rest, acc)
+      end
+      end
+    end
+    end
+  end
+
+  fn close_all(conns) do
+    match conns do
+    Nil -> ()
+    Cons(conn, rest) -> do
       let _ = Db.close(conn)
-      ping_conns(rest, acc)
+      close_all(rest)
     end
     end
   end
-end
 
-fn close_all(conns) do
-  match conns do
-  Nil -> ()
-  Cons(conn, rest) -> do
-    let _ = Db.close(conn)
-    close_all(rest)
-  end
-  end
-end
-
-fn replenish_idle(cfg_opt, healthy) do
-  match cfg_opt do
-  None -> healthy
-  Some(cfg) -> do
-    let n = list_len(healthy)
-    let deficit = cfg.min_size - n
-    if deficit > 0 do warm_up(cfg.conn_config, deficit, healthy, 0)
-    else healthy
+  fn replenish_idle(cfg_opt, healthy) do
+    match cfg_opt do
+    None -> healthy
+    Some(cfg) -> do
+      let n = list_len(healthy)
+      let deficit = cfg.min_size - n
+      if deficit > 0 do
+        warm_up(cfg.conn_config, deficit, healthy, 0)
+      else
+        healthy
+      end
+    end
     end
   end
-  end
-end
 
--- ---- Pool actor ----
--- State fields (alphabetical order for actor_get_int indexing):
---   0: checked_out : Int
---   1: config      : Option(PoolConfig)
---   2: idle        : List(DbConn)
---   3: idle_count  : Int
+  -- ---- Pool actor ----
+  -- State fields (alphabetical order for actor_get_int indexing):
+  --   0: checked_out : Int
+  --   1: config      : Option(PoolConfig)
+  --   2: idle        : List(DbConn)
+  --   3: idle_count  : Int
 
-type PoolState = {
-  checked_out : Int,
-  config      : Option(PoolConfig),
-  idle        : List(DbConn),
-  idle_count  : Int
-}
-
-actor Pool do
-  state {
+  type PoolState = {
     checked_out : Int,
-    config      : Option(PoolConfig),
-    idle        : List(DbConn),
-    idle_count  : Int
-  }
-  init {
-    checked_out: 0,
-    config: None,
-    idle: Nil,
-    idle_count: 0
+    config : Option(PoolConfig),
+    idle : List(DbConn),
+    idle_count : Int
   }
 
-  -- Initialises the pool with a config and pre-connects min_size connections.
-  on PoolInit(cfg : PoolConfig) do
-    handle_pool_init(state, cfg)
+  actor Pool do
+    state {
+      checked_out : Int,
+      config      : Option(PoolConfig),
+      idle        : List(DbConn),
+      idle_count  : Int
+    }
+    init {
+      checked_out: 0,
+      config: None,
+      idle: Nil,
+      idle_count: 0
+    }
+
+    -- Initialises the pool with a config and pre-connects min_size connections.
+    on PoolInit(cfg : PoolConfig) do
+      handle_pool_init(state, cfg)
+    end
+
+    -- actor_call reads only the tag from the message; reply_to is injected by
+    -- the runtime as field[0], so the handler receives it here as a parameter.
+    on Checkout(reply_to) do
+      let result = handle_checkout(state)
+      -- Bind the new state to a local before returning it. A handler whose final
+      -- expression is a field projection (`result.new_state`) loses the state
+      -- update in compiled code (march bug; the interpreter is correct), so every
+      -- checkout left idle/checked_out unchanged and handed out already-owned
+      -- connections, corrupting the heap on first use.
+      let new_state = result.new_state
+      let _ = actor_reply(reply_to, result.conn)
+      new_state
+    end
+
+    -- Returns a connection to the idle pool.
+    on Checkin(conn : DbConn) do
+      { state with
+        idle: Cons(conn, state.idle),
+        idle_count: state.idle_count + 1,
+        checked_out: state.checked_out - 1 }
+    end
+
+    -- A checked-out connection the caller closed instead of returning (it
+    -- broke, or a callback panicked mid-use). The next checkout that finds
+    -- the idle list empty connects a new one.
+    on Discarded() do
+      { state with checked_out: state.checked_out - 1 }
+    end
+
+    -- Pings all idle connections and replenishes to min_size.
+    on PoolPing() do
+      let healthy  = ping_conns(state.idle, Nil)
+      let new_idle = replenish_idle(state.config, healthy)
+      let new_n    = list_len(new_idle)
+      { state with idle: new_idle, idle_count: new_n }
+    end
+
+    -- Closes all idle connections.
+    on Shutdown() do
+      let _ = close_all(state.idle)
+      { state with idle: Nil, idle_count: 0 }
+    end
   end
 
-  -- actor_call reads only the tag from the message; reply_to is injected by
-  -- the runtime as field[0], so the handler receives it here as a parameter.
-  on Checkout(reply_to) do
-    let result = handle_checkout(state)
-    -- Bind the new state to a local before returning it. A handler whose final
-    -- expression is a field projection (`result.new_state`) loses the state
-    -- update in compiled code (march bug; the interpreter is correct), so every
-    -- checkout left idle/checked_out unchanged and handed out already-owned
-    -- connections, corrupting the heap on first use.
-    let new_state = result.new_state
-    let _ = actor_reply(reply_to, result.conn)
-    new_state
+  fn handle_pool_init(state : PoolState, cfg : PoolConfig) do
+    match state.config do
+    Some(_) -> state
+    None -> do
+      let conns = warm_up(cfg.conn_config, cfg.min_size, [], 0)
+      let n = list_len(conns)
+      { state with config: Some(cfg), idle: conns, idle_count: n }
+    end
+    end
   end
 
-  -- Returns a connection to the idle pool.
-  on Checkin(conn : DbConn) do
-    { state with
-      idle: Cons(conn, state.idle),
-      idle_count: state.idle_count + 1,
-      checked_out: state.checked_out - 1 }
-  end
-
-  -- Pings all idle connections and replenishes to min_size.
-  on PoolPing() do
-    let healthy  = ping_conns(state.idle, Nil)
-    let new_idle = replenish_idle(state.config, healthy)
-    let new_n    = list_len(new_idle)
-    { state with idle: new_idle, idle_count: new_n }
-  end
-
-  -- Closes all idle connections.
-  on Shutdown() do
-    let _ = close_all(state.idle)
-    { state with idle: Nil, idle_count: 0 }
-  end
-end
-
-fn handle_pool_init(state : PoolState, cfg : PoolConfig) do
-  match state.config do
-  Some(_) -> state
-  None -> do
-    let conns = warm_up(cfg.conn_config, cfg.min_size, Nil, 0)
-    let n = list_len(conns)
-    { state with config: Some(cfg), idle: conns, idle_count: n }
-  end
-  end
-end
-
--- Returns {conn: Option(DbConn), new_state: PoolState}.
-fn handle_checkout(state : PoolState) do
-  match state.config do
-  None -> { conn: None, new_state: state }
-  Some(cfg) ->
-    match state.idle do
-    Cons(conn, rest) ->
-      { conn: Some(conn),
-        new_state: { state with idle: rest, idle_count: state.idle_count - 1,
-                                 checked_out: state.checked_out + 1 } }
-    Nil ->
-      if state.checked_out < cfg.max_size do
-        match Connection.connect(cfg.conn_config) do
-        Ok(new_conn) ->
-          { conn: Some(Db.from_postgres(new_conn)),
-            new_state: { state with checked_out: state.checked_out + 1 } }
-        Err(_) ->
+  -- Returns {conn: Option(DbConn), new_state: PoolState}.
+  fn handle_checkout(state : PoolState) do
+    match state.config do
+    None -> { conn: None, new_state: state }
+    Some(cfg) -> do
+      match state.idle do
+      Cons(conn, rest) -> do
+        {
+          conn: Some(conn),
+          new_state: { state with idle: rest, idle_count: state.idle_count - 1, checked_out: state.checked_out + 1 }
+        }
+      end
+      Nil -> do
+        if state.checked_out < cfg.max_size do
+          match Connection.connect(cfg.conn_config) do
+          Ok(new_conn) -> do
+            {
+              conn: Some(Db.from_postgres(new_conn)),
+              new_state: { state with checked_out: state.checked_out + 1 }
+            }
+          end
+          Err(_) -> { conn: None, new_state: state }
+          end
+        else
           { conn: None, new_state: state }
         end
-      else
-        { conn: None, new_state: state }
+      end
       end
     end
+    end
   end
-end
 
--- ---- Public API ----
+  -- ---- Public API ----
 
---- Starts a new pool actor, pre-connecting min_size connections.
----
---- Returns a Pid that can be passed to checkout/checkin/shutdown.
---- Requires a live PostgreSQL server at the address in `config`.
-fn start(config) do
-  let pool = spawn(Pool)
-  let _ = send(pool, PoolInit(config))
-  pool
-end
+  --- Starts a new pool actor, pre-connecting min_size connections.
+  ---
+  --- Returns a Pid that can be passed to checkout/checkin/shutdown.
+  --- Requires a live PostgreSQL server at the address in `config`.
+  fn start(config) do
+    let pool = spawn(Pool)
+    let _ = send(pool, PoolInit(config))
+    pool
+  end
 
---- Checks out a connection from the pool.
----
---- Connects a new connection if the idle list is empty and the pool has capacity.
---- Returns `Ok(DbConn)` or `Err(String)` if no connection is available.
----
---- Uses actor_call (synchronous) via Task.async so the caller blocks until
---- the pool actor processes the request.  `Checkout(0)` passes typechecking
---- (Checkout is 1-arg from the handler definition); the runtime reads only
---- the tag and discards all fields, injecting reply_to itself as field[0].
-fn checkout(pool) do
-  let t = Authority.must(Task.async(fn () ->
-    match actor_call(pool, Checkout(0), 5000) do
-    Err(e) -> Err("pool actor: " ++ e)
-    Ok(maybe_conn) ->
-      match maybe_conn do
-      None       -> Err("no connection available")
-      Some(conn) -> Ok(conn)
+  --- Checks out a connection from the pool.
+  ---
+  --- Connects a new connection if the idle list is empty and the pool has capacity.
+  --- Returns `Ok(DbConn)` or `Err(String)` if no connection is available.
+  ---
+  --- Uses actor_call (synchronous) via Task.async so the caller blocks until
+  --- the pool actor processes the request.  `Checkout(0)` passes typechecking
+  --- (Checkout is 1-arg from the handler definition); the runtime reads only
+  --- the tag and discards all fields, injecting reply_to itself as field[0].
+  fn checkout(pool) do
+    let t =
+      Authority.must(Task.async(fn () ->
+        match actor_call(pool, Checkout(0), 5000) do
+        Err(e) -> Err("pool actor: " ++ e)
+        Ok(maybe_conn) -> do
+          match maybe_conn do
+          None -> Err("no connection available")
+          Some(conn) -> Ok(conn)
+          end
+        end
+        end
+      ))
+    task_await_unwrap(t)
+  end
+
+  --- Returns a connection to the pool.
+  ---
+  --- Returns `Some(())` when the pool actor is alive, `None` if it has stopped.
+  fn checkin(pool, conn) do
+    send(pool, Checkin(conn))
+  end
+
+  --- Closes a checked-out connection instead of returning it to the pool,
+  --- for one that is broken or in an unknown state.
+  fn discard(pool, conn) do
+    let _ = Db.close(conn)
+    send(pool, Discarded)
+  end
+
+  --- Executes a callback with a pooled connection, checking it back in afterwards.
+  ---
+  --- Returns `Ok(result)` on success or `Err(reason)` if checkout fails.
+  ---
+  --- If the callback panics, the connection is closed (whatever it was doing
+  --- is unfinished) and the panic is raised again. Without this every panic
+  --- kept a connection checked out for ever, and after `max_size` of them no
+  --- checkout could succeed.
+  fn with_conn(pool, callback) do
+    match checkout(pool) do
+    Ok(conn) -> do
+      -- __try_call_val, not __try_call: the callback's result may be a heap
+      -- value, which only the value-carrying variant preserves.
+      match __try_call_val(fn _ -> callback(conn)) do
+      Ok(result) -> do
+        let _ = checkin(pool, conn)
+        Ok(result)
+      end
+      Err(msg) -> do
+        let _ = discard(pool, conn)
+        panic(msg)
+      end
       end
     end
-  ))
-  task_await_unwrap(t)
-end
-
---- Returns a connection to the pool.
----
---- Returns `Some(())` when the pool actor is alive, `None` if it has stopped.
-fn checkin(pool, conn) do
-  send(pool, Checkin(conn))
-end
-
---- Executes a callback with a pooled connection, checking it back in afterwards.
----
---- Returns `Ok(result)` on success or `Err(reason)` if checkout fails.
-fn with_conn(pool, callback) do
-  match checkout(pool) do
-  Ok(conn) -> do
-    let result = callback(conn)
-    let _ = checkin(pool, conn)
-    Ok(result)
+    Err(reason) -> Err(reason)
+    end
   end
-  Err(reason) -> Err(reason)
+
+  --- Like `with_conn`, for a callback that returns a `Result(a, String)`.
+  ---
+  --- When the callback returns `Err`, the connection may be the reason (the
+  --- server restarted, the socket broke), so it is pinged before going back
+  --- to the pool and closed if the ping fails. Otherwise it would stay idle
+  --- and fail every request it was handed. The ping costs one round trip on
+  --- the error path only. A checkout failure comes back as `Err(reason)`.
+  fn with_conn_result(pool, callback) do
+    match checkout(pool) do
+    Err(reason) -> Err(reason)
+    Ok(conn) -> do
+      match __try_call_val(fn _ -> callback(conn)) do
+      Err(msg) -> do
+        let _ = discard(pool, conn)
+        panic(msg)
+      end
+      Ok(Ok(v)) -> do
+        let _ = checkin(pool, conn)
+        Ok(v)
+      end
+      Ok(Err(e)) -> do
+        let _ =
+          match Db.ping(conn) do
+          Ok(_) -> checkin(pool, conn)
+          Err(_) -> discard(pool, conn)
+          end
+        Err(e)
+      end
+      end
+    end
+    end
   end
-end
 
---- Executes a callback with a pooled connection held exclusively for the
---- callback's entire lifetime.
----
---- Semantically identical to `with_conn` today — kept as a separate entry
---- point so transactional callers (e.g. `Depot.Transaction.run_pool`)
---- can express their intent ("don't reap or reuse this connection until
---- I'm done") and so future pool extensions (idle-reap timers, health
---- pings) can special-case pinned connections without affecting the
---- standard lease path.
-fn with_conn_pinned(pool, callback) do
-  with_conn(pool, callback)
-end
+  --- Executes a callback with a pooled connection held exclusively for the
+  --- callback's entire lifetime.
+  ---
+  --- Semantically identical to `with_conn` today — kept as a separate entry
+  --- point so transactional callers (e.g. `Depot.Transaction.run_pool`)
+  --- can express their intent ("don't reap or reuse this connection until
+  --- I'm done") and so future pool extensions (idle-reap timers, health
+  --- pings) can special-case pinned connections without affecting the
+  --- standard lease path.
+  fn with_conn_pinned(pool, callback) do
+    with_conn(pool, callback)
+  end
 
---- Returns a PoolStats snapshot of the pool's current state.
----
---- Uses actor_get_int on state fields 0 (checked_out) and 3 (idle_count).
---- `total_size` equals `idle_count + active_count`; `waiting_count` is always 0.
-fn stats(pool) do
-  let active = actor_get_int(pool, 0)
-  let idle   = actor_get_int(pool, 3)
-  { idle_count: idle,
-    active_count: active,
-    waiting_count: 0,
-    total_size: idle + active }
-end
+  --- Returns a PoolStats snapshot of the pool's current state.
+  ---
+  --- Uses actor_get_int on state fields 0 (checked_out) and 3 (idle_count).
+  --- `total_size` equals `idle_count + active_count`; `waiting_count` is always 0.
+  fn stats(pool) do
+    let active = actor_get_int(pool, 0)
+    let idle = actor_get_int(pool, 3)
+    {
+      idle_count: idle,
+      active_count: active,
+      waiting_count: 0,
+      total_size: idle + active
+    }
+  end
 
---- Sends a ping to the pool to health-check and replenish idle connections.
-fn ping(pool) do
-  send(pool, PoolPing())
-end
+  --- Sends a ping to the pool to health-check and replenish idle connections.
+  fn ping(pool) do
+    send(pool, PoolPing)
+  end
 
---- Shuts down the pool actor and closes all idle connections.
-fn shutdown(pool) do
-  send(pool, Shutdown())
-end
+  --- Shuts down the pool actor and closes all idle connections.
+  fn shutdown(pool) do
+    send(pool, Shutdown)
+  end
 
 end
