@@ -300,4 +300,29 @@ mod TestPoolLive do
     end
   end
 
+  test "concurrent checkouts and checkins keep every connection accounted for" do
+    -- 8 tasks share 2 connections, so checkouts keep queueing behind the
+    -- connections checked back in.
+    let pool = live_pool(2, 2)
+    assert settled(pool, 2, 0, 200)
+    let tasks =
+      List.map(List.range(0, 8), fn _ ->
+        Authority.must(Task.async(fn () ->
+          List.fold_left(List.range(0, 50), 0, fn (ok, _) ->
+            match Pool.with_conn(pool, fn db -> select_one(db)) do
+            Ok(true) -> ok + 1
+            _ -> ok
+            end
+          )
+        ))
+      )
+    let oks = List.map(tasks, fn t -> task_await_unwrap(t))
+    assert List.all(oks, fn n -> n == 50)
+    assert settled(pool, 2, 0, 200)
+    let s = Pool.stats(pool)
+    assert s.total_size == 2
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
 end
