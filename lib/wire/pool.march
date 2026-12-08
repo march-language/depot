@@ -95,13 +95,19 @@ mod Pool do
   fn take_slot(table, i) do
     if Vault.has(table, slot_key(i)) do
       if Vault.put_new(table, claim_key(i), SlotMark) do
-        let got = Vault.get(table, slot_key(i))
-        let _ = Vault.drop(table, slot_key(i))
+        -- Drop the slot only if it held a connection: an empty slot can be
+        -- filled by a checkin at any moment (put_new needs no claim), and
+        -- dropping it then would lose that connection.
+        let got =
+          match Vault.get(table, slot_key(i)) do
+          Some(SlotConn(conn)) -> do
+            let _ = Vault.drop(table, slot_key(i))
+            Some(conn)
+          end
+          _ -> None
+          end
         let _ = Vault.drop(table, claim_key(i))
-        match got do
-        Some(SlotConn(conn)) -> Some(conn)
-        _ -> None
-        end
+        got
       else
         None
       end
