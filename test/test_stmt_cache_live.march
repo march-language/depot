@@ -197,4 +197,64 @@ test "statements without result rows cache too (NoData)" do
   end
 end
 
+-- The buffered reader against the server: a reply far larger than one read,
+-- through every read path, and the connection still in step afterwards.
+test "a 300 kB value reads whole through simple, unnamed and cached queries" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let sq = cell(simple_query(conn, "SELECT repeat('x', 300000)"))
+    let miss = cell(exec_prepared(conn, "SELECT repeat($1, 300000)", [ParamText("y")]))
+    let hit = cell(exec_prepared(conn, "SELECT repeat($1, 300000)", [ParamText("z")]))
+    let after = cell(exec_prepared(conn, "SELECT $1::int + 1 AS n", [ParamText("1")]))
+    let _ = close(conn)
+    let _ = assert String.byte_size(sq) == 300000
+    let _ = assert String.byte_size(miss) == 300000
+    let _ = assert String.byte_size(hit) == 300000
+    let _ = assert String.slice(hit, 299999, 1) == "z"
+    assert after == "2"
+  end
+end
+
+test "many rows, notices and an error in a row keep the connection in step" do
+  match connect(test_config()) do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let rows = exec_prepared(conn, "SELECT g, repeat('r', 200) FROM generate_series(1, 2000) g", [])
+    let n = match rows do
+      Ok(r) -> List.length(r.rows)
+      Err(_) -> 0
+    end
+    let noticed = simple_query(conn, "DO $$ BEGIN RAISE NOTICE 'one'; RAISE NOTICE 'two'; END $$")
+    let bad = exec_prepared(conn, "SELECT 1/0", [])
+    let after = cell(simple_query(conn, "SELECT 'ok'"))
+    let _ = close(conn)
+    let _ = assert n == 2000
+    let _ = assert tag(noticed) == "DO"
+    let _ = assert is_err(bad)
+    assert after == "ok"
+  end
+end
+
+test "connect reads through a buffer (its rbuf table opens)" do
+  match connect(test_config()) do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let buffered = match conn.rbuf do
+      Some(_) -> true
+      None -> false
+    end
+    let r = cell(simple_query(conn, "SELECT 'still in step'"))
+    let _ = close(conn)
+    let _ = assert buffered
+    assert r == "still in step"
+  end
+end
+
 end -- mod TestStmtCacheLive

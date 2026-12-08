@@ -160,6 +160,18 @@ Not for a transaction-mode PgBouncer before 1.21 (or with
 `max_prepared_statements = 0`): a later query can land on a backend that never
 saw the Parse.
 
+### Buffered reads
+
+Every connection reads the server's replies through a receive buffer: one
+socket read takes in whatever has arrived (up to 64 KiB), and the messages in
+it are decoded from the buffer. A typical reply (BindComplete, DataRow,
+CommandComplete, ReadyForQuery) costs one read instead of one or two
+`recv_exact` per message. A message larger than the buffer is finished with
+one exact read. Bytes read past the end of a reply (an asynchronous notice
+that arrived in the same read) are kept for the next query in a per-connection
+Vault table, `depot.rbuf.<uuid>`, closed by `close`. If the app's `IO.Mut`
+scope refuses that table, the connection falls back to unbuffered reads.
+
 ## Core modules
 
 | Module              | Responsibility                                              |

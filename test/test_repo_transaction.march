@@ -156,7 +156,7 @@ test "run rolls back when callback panics" do
 end
 
 test "Transaction.run accepts DbConn (structural)" do
-  let raw = { sock: loopback_socket(), pid: 99, secret_key: 0, parameters: Map.empty(), stmts: None }
+  let raw = { sock: loopback_socket(), pid: 99, secret_key: 0, parameters: Map.empty(), stmts: None, rbuf: None }
   let conn = Db.from_postgres(raw)
   -- Partial application confirms the type signature at compile time.
   -- (Don't actually call it — there's no live DB in this test.)

@@ -227,7 +227,8 @@ end
 --- Reads one complete backend message from a TCP socket.
 ---
 --- Reads the 5-byte header (type + length), then the payload,
---- and decodes the result.
+--- and decodes the result. Two `Socket.recv_exact` calls per message; the
+--- buffered reader (`read_msg` with a `Buffered` reader) is the fast path.
 fn recv_msg(sock) do
   match Socket.recv_exact(sock, 5) do
   Err(e)     -> Err("recv header: " ++ Socket.error_message(e))
@@ -248,6 +249,175 @@ fn recv_msg(sock) do
       end
     end
   end
+  end
+end
+
+-- ---- Buffered receive ----
+
+--- Bytes read off the socket that have not been decoded yet: `data` from
+--- byte `pos` on. Decoding a message advances `pos` instead of copying the
+--- rest of the buffer, so a read that brought in several messages is
+--- consumed in place; only a partial message at the end is ever copied (into
+--- the next read's buffer).
+type RecvBuf = { data : Bytes, pos : Int }
+
+--- How a connection reads backend messages: one `recv_exact` for each
+--- header and each payload (`Unbuffered`), or whatever the socket has, up
+--- to `recv_chunk_size` bytes, per read (`Buffered`).
+type Reader = Unbuffered | Buffered(RecvBuf)
+
+--- The result of looking for one whole message in a buffer.
+---
+--- `Framed(type_byte, payload, next_pos)`: a whole message, and where the
+--- next one starts. `NeedBytes(n)`: the message at `pos` is `n` bytes long
+--- (5 while its header is incomplete) and the buffer holds fewer.
+--- `BadFrame(msg)`: the header's length field is invalid.
+type Frame = Framed(Int, Bytes, Int) | NeedBytes(Int) | BadFrame(String)
+
+--- The most bytes one buffered read asks the socket for (the runtime's own
+--- per-read cap). A message whose missing part is larger than this is read
+--- with one `recv_exact` instead of a series of reads and concatenations.
+let recv_chunk_size = 65536
+
+--- An empty receive buffer.
+---
+--- march> buffered_len(empty_buf())
+--- 0
+fn empty_buf() do
+  { data: Bytes.empty(), pos: 0 }
+end
+
+--- A receive buffer holding `b`, undecoded.
+---
+--- march> buffered_len(buf_of(Bytes.from_list([1, 2, 3])))
+--- 3
+fn buf_of(b) do
+  { data: b, pos: 0 }
+end
+
+--- How many undecoded bytes `rb` holds.
+---
+--- march> buffered_len({ data: Bytes.from_list([1, 2, 3]), pos: 1 })
+--- 2
+fn buffered_len(rb) do
+  Bytes.length(rb.data) - rb.pos
+end
+
+--- The undecoded bytes of `rb`.
+---
+--- march> Bytes.to_list(leftover({ data: Bytes.from_list([1, 2, 3]), pos: 1 }))
+--- [2, 3]
+fn leftover(rb) do
+  if rb.pos == 0 do rb.data
+  else Bytes.slice(rb.data, rb.pos, buffered_len(rb))
+  end
+end
+
+--- The undecoded bytes a reader holds (none for `Unbuffered`).
+fn reader_leftover(rd) do
+  match rd do
+  Unbuffered -> Bytes.empty()
+  Buffered(rb) -> leftover(rb)
+  end
+end
+
+--- Finds the message starting at `pos` in `data`, if all of it is there.
+---
+--- march> match next_frame(Bytes.from_list([50, 0, 0, 0, 4, 90]), 0) do | Framed(t, p, next) -> (t, Bytes.length(p), next) | _ -> (0, 0, 0) end
+--- (50, 0, 5)
+---
+--- march> next_frame(Bytes.from_list([50, 0, 0]), 0)
+--- NeedBytes(5)
+---
+--- march> next_frame(Bytes.from_list([68, 0, 0, 0, 10, 0]), 0)
+--- NeedBytes(11)
+fn next_frame(data, pos) do
+  let avail = Bytes.length(data) - pos
+  if avail < 5 do
+    NeedBytes(5)
+  else
+    let msg_len = read_i32(data, pos + 1)
+    if msg_len < 4 do
+      BadFrame("invalid message: negative payload length")
+    else
+      let total = msg_len + 1
+      if avail < total do NeedBytes(total)
+      else Framed(Bytes.get(data, pos), Bytes.slice(data, pos + 5, msg_len - 4), pos + total)
+      end
+    end
+  end
+end
+
+-- Reads more bytes into `rb` until it can hold a message of `total` bytes
+-- (one read, unless the reads come back short). The undecoded tail moves to
+-- the front of the new buffer; already-decoded bytes are dropped here.
+pfn fill(sock, rb, total) do
+  let have = buffered_len(rb)
+  let missing = total - have
+  if missing > recv_chunk_size do
+    match Socket.recv_exact(sock, missing) do
+    Err(e) -> Err("recv payload: " ++ Socket.error_message(e))
+    Ok(rest) ->
+      if have == 0 do Ok(buf_of(rest))
+      else Ok(buf_of(Bytes.concat(leftover(rb), rest)))
+      end
+    end
+  else
+    match Socket.recv(sock, recv_chunk_size) do
+    Err(e) -> Err("recv: " ++ Socket.error_message(e))
+    Ok(chunk) ->
+      if chunk == "" do
+        Err("recv: connection closed")
+      else
+        if have == 0 do Ok(buf_of(Bytes.from_string(chunk)))
+        else Ok(buf_of(Bytes.concat(leftover(rb), Bytes.from_string(chunk))))
+        end
+      end
+    end
+  end
+end
+
+--- Reads one complete backend message through the receive buffer `rb`,
+--- reading from `sock` only when `rb` does not already hold all of it.
+---
+--- Returns `Ok((message, rb2))`, where `rb2` holds the bytes read past the
+--- message, or `Err(String)`. One read usually brings in a whole reply
+--- (BindComplete, DataRow, CommandComplete, ReadyForQuery): the later
+--- messages then come out of `rb2` without touching the socket.
+fn recv_msg_buffered(sock, rb) do
+  match next_frame(rb.data, rb.pos) do
+  Framed(type_byte, payload, next) -> do
+    -- A fully consumed buffer is dropped, not kept around at its old size.
+    let rest = if next >= Bytes.length(rb.data) do empty_buf()
+               else { data: rb.data, pos: next } end
+    match decode(type_byte, payload) do
+    Ok(msg) -> Ok((msg, rest))
+    Err(e)  -> Err(e)
+    end
+  end
+  NeedBytes(total) ->
+    match fill(sock, rb, total) do
+    Ok(rb2) -> recv_msg_buffered(sock, rb2)
+    Err(e)  -> Err(e)
+    end
+  BadFrame(e) -> Err(e)
+  end
+end
+
+--- Reads one backend message with reader `rd`. Returns the message and the
+--- reader to use for the next one.
+fn read_msg(sock, rd) do
+  match rd do
+  Unbuffered ->
+    match recv_msg(sock) do
+    Ok(msg) -> Ok((msg, Unbuffered))
+    Err(e)  -> Err(e)
+    end
+  Buffered(rb) ->
+    match recv_msg_buffered(sock, rb) do
+    Ok((msg, rb2)) -> Ok((msg, Buffered(rb2)))
+    Err(e)         -> Err(e)
+    end
   end
 end
 

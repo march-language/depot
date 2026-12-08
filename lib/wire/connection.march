@@ -66,12 +66,22 @@ type StmtEntry = { name : String, columns : List(String) }
 --- `stmts` is the connection's prepared-statement cache, keyed by SQL text
 --- (`None` until `enable_statement_cache`; then `exec_prepared` parses each
 --- distinct SQL once per connection and re-runs it with Bind + Execute).
+---
+--- `rbuf` holds the bytes a buffered read brought in past the end of the
+--- last exchange (key `"pending"`; normally absent). Each exchange reads its
+--- reply through a local receive buffer, one `Socket.recv` per batch of
+--- messages instead of two `recv_exact` per message, and leaves anything it
+--- read past its ReadyForQuery here for the next exchange (an asynchronous
+--- NoticeResponse / ParameterStatus can follow a ReadyForQuery in the same
+--- read). `None` (the table could not be opened, or a hand-built ConnState)
+--- reads unbuffered: exactly one message at a time.
 type ConnState = {
   sock       : Socket,
   pid        : Int,
   secret_key : Int,
   parameters : Map(String, String),
-  stmts      : Option(Vault(StmtEntry))
+  stmts      : Option(Vault(StmtEntry)),
+  rbuf       : Option(Vault(String))
 }
 
 -- ---- Helpers ----
@@ -215,7 +225,7 @@ pfn client_nonce() do
   a ++ b
 end
 
-pfn authenticate_scram(sock, cfg, mechanisms) do
+pfn authenticate_scram(sock, rd0, cfg, mechanisms) do
   -- Verify SCRAM-SHA-256 is offered
   fn has_scram(mechs) do
     match mechs do
@@ -231,9 +241,9 @@ pfn authenticate_scram(sock, cfg, mechanisms) do
     match send_msg(sock, SASLInitialResponse("SCRAM-SHA-256", Bytes.from_string(client_first))) do
     Err(e) -> Err("scram send initial: " ++ e)
     Ok(_)  ->
-      match recv_msg(sock) do
+      match read_msg(sock, rd0) do
       Err(e) -> Err(e)
-      Ok(AuthSASLContinue(server_bytes)) -> do
+      Ok((AuthSASLContinue(server_bytes), rd1)) -> do
         let server_first  = Bytes.to_string(server_bytes)
         let fields        = scram_parse_server_first(server_first)
         let combined_nonce = lookup_field(fields, "r")
@@ -255,16 +265,16 @@ pfn authenticate_scram(sock, cfg, mechanisms) do
         match send_msg(sock, SASLResponse(Bytes.from_string(client_final))) do
         Err(e) -> Err("scram send response: " ++ e)
         Ok(_)  ->
-          match recv_msg(sock) do
+          match read_msg(sock, rd1) do
           Err(e)                -> Err(e)
-          Ok(AuthSASLFinal(server_final_bytes)) -> do
+          Ok((AuthSASLFinal(server_final_bytes), rd2)) -> do
             let server_final = Bytes.to_string(server_final_bytes)
             let sfinal_fields = scram_parse_server_first(server_final)
             let server_sig_b64 = lookup_field(sfinal_fields, "v")
             if server_sig_b64 == expected_server_sig do
-              match recv_msg(sock) do
-              Ok(AuthOk) -> Ok(())
-              Ok(ErrorResponse(fields)) -> Err("auth failed: " ++ fields.message)
+              match read_msg(sock, rd2) do
+              Ok((AuthOk, rd3)) -> Ok(rd3)
+              Ok((ErrorResponse(fields), _)) -> Err("auth failed: " ++ fields.message)
               Ok(_)  -> Err("unexpected message after SASL final")
               Err(e) -> Err(e)
               end
@@ -272,14 +282,14 @@ pfn authenticate_scram(sock, cfg, mechanisms) do
               Err("SCRAM server signature verification failed")
             end
           end
-          Ok(ErrorResponse(fields)) -> Err("auth failed: " ++ fields.message)
+          Ok((ErrorResponse(fields), _)) -> Err("auth failed: " ++ fields.message)
           Ok(_) -> Err("unexpected reply after SASL response")
           end
         end
         end  -- else do
         end  -- if !String.starts_with(...) (line 207)
       end
-      Ok(ErrorResponse(fields)) -> Err("server rejected connection: " ++ fields.message)
+      Ok((ErrorResponse(fields), _)) -> Err("server rejected connection: " ++ fields.message)
       Ok(_) -> Err("unexpected reply after SASL initial")
       end
     end
@@ -290,24 +300,26 @@ end
 
 -- ---- Auth exchange ----
 
-pfn authenticate(sock, cfg, auth_msg) do
+-- Returns the reader to continue with: the server sends the startup
+-- messages right behind AuthenticationOk, often in the same read.
+pfn authenticate(sock, rd, cfg, auth_msg) do
   match auth_msg do
-  AuthOk -> Ok(())
+  AuthOk -> Ok(rd)
   AuthMD5(salt) -> do
     let pw = Option.unwrap_or(cfg.password, "")
     match send_msg(sock, PasswordMessage(md5_password(pw, cfg.user, salt))) do
     Err(e) -> Err("send password: " ++ e)
     Ok(_)  ->
-      match recv_msg(sock) do
-      Err(e)                    -> Err(e)
-      Ok(AuthOk)                -> Ok(())
-      Ok(ErrorResponse(fields)) -> Err("auth failed: " ++ fields.message)
-      Ok(_)                     -> Err("unexpected reply after password")
+      match read_msg(sock, rd) do
+      Err(e)                         -> Err(e)
+      Ok((AuthOk, rd1))              -> Ok(rd1)
+      Ok((ErrorResponse(fields), _)) -> Err("auth failed: " ++ fields.message)
+      Ok(_)                          -> Err("unexpected reply after password")
       end
     end
   end
   AuthSASL(mechanisms) ->
-    authenticate_scram(sock, cfg, mechanisms)
+    authenticate_scram(sock, rd, cfg, mechanisms)
   ErrorResponse(fields) ->
     Err("server rejected connection: " ++ fields.message)
   _ ->
@@ -317,18 +329,22 @@ end
 
 -- ---- Startup drain ----
 
-pfn drain_startup(sock, params, pid, secret) do
-  match recv_msg(sock) do
+pfn drain_startup(sock, rbuf, rd, params, pid, secret) do
+  match read_msg(sock, rd) do
   Err(e) -> Err(e)
-  Ok(ParameterStatus(name, value)) ->
-    drain_startup(sock, Map.insert(params, name, value, str_lt), pid, secret)
-  Ok(BackendKeyData(p, s)) ->
-    drain_startup(sock, params, p, s)
-  Ok(NoticeResponse(_)) ->
-    drain_startup(sock, params, pid, secret)
-  Ok(ReadyForQuery(_)) ->
-    Ok({ sock: sock, pid: pid, secret_key: secret, parameters: params, stmts: None })
-  Ok(ErrorResponse(fields)) ->
+  Ok((ParameterStatus(name, value), rd1)) ->
+    drain_startup(sock, rbuf, rd1, Map.insert(params, name, value, str_lt), pid, secret)
+  Ok((BackendKeyData(p, s), rd1)) ->
+    drain_startup(sock, rbuf, rd1, params, p, s)
+  Ok((NoticeResponse(_), rd1)) ->
+    drain_startup(sock, rbuf, rd1, params, pid, secret)
+  Ok((ReadyForQuery(_), rd1)) -> do
+    let conn = { sock: sock, pid: pid, secret_key: secret, parameters: params,
+                 stmts: None, rbuf: rbuf }
+    park_reader(conn, rd1)
+    Ok(conn)
+  end
+  Ok((ErrorResponse(fields), _)) ->
     Err("startup error: " ++ fields.message)
   Ok(_) ->
     Err("unexpected message during startup")
@@ -337,37 +353,57 @@ end
 
 -- ---- Public API ----
 
-pfn connect_finish(sock, cfg, auth_msg) do
-  match authenticate(sock, cfg, auth_msg) do
-  Err(e) -> do
-    let _ = Socket.close(sock)
-    Err(e)
+-- Closes a connection that failed during startup, and its read-buffer table.
+pfn abort_connect(sock, rbuf, e) do
+  let _ = Socket.close(sock)
+  match rbuf do
+  Some(table) -> Vault.close(table)
+  None -> ()
   end
-  Ok(_) ->
-    match drain_startup(sock, Map.empty(), 0, 0) do
-    Err(e) -> do
-      let _ = Socket.close(sock)
-      Err(e)
-    end
+  Err(e)
+end
+
+pfn connect_finish(sock, rbuf, rd, cfg, auth_msg) do
+  match authenticate(sock, rd, cfg, auth_msg) do
+  Err(e) -> abort_connect(sock, rbuf, e)
+  Ok(rd1) ->
+    match drain_startup(sock, rbuf, rd1, Map.empty(), 0, 0) do
+    Err(e) -> abort_connect(sock, rbuf, e)
     Ok(conn) -> Ok(conn)
     end
   end
 end
 
-pfn connect_after_tcp(sock, cfg) do
-  match send_msg(sock, Startup(startup_params(cfg))) do
-  Err(e) -> do
-    let _ = Socket.close(sock)
-    Err("send startup: " ++ e)
-  end
-  Ok(_) ->
-    match recv_msg(sock) do
-    Err(e) -> do
-      let _ = Socket.close(sock)
-      Err(e)
+-- The table that carries a connection's unread bytes between exchanges
+-- (see ConnState.rbuf), under a fresh random name. `None` if the name or the
+-- table is refused (IO.Random / IO.Mut scope): the connection then reads
+-- unbuffered, as it always could.
+pfn open_read_buffer() do
+  match UUID.v4() do
+  Err(_) -> None
+  Ok(id) -> do
+    let opened : Result(Vault(String), CapError) = Vault.new("depot.rbuf." ++ UUID.to_string(id))
+    match opened do
+    Ok(table) -> Some(table)
+    Err(_) -> None
     end
-    Ok(auth_msg) ->
-      connect_finish(sock, cfg, auth_msg)
+  end
+  end
+end
+
+pfn connect_after_tcp(sock, cfg) do
+  let rbuf = open_read_buffer()
+  let rd = match rbuf do
+    Some(_) -> Buffered(empty_buf())
+    None -> Unbuffered
+  end
+  match send_msg(sock, Startup(startup_params(cfg))) do
+  Err(e) -> abort_connect(sock, rbuf, "send startup: " ++ e)
+  Ok(_) ->
+    match read_msg(sock, rd) do
+    Err(e) -> abort_connect(sock, rbuf, e)
+    Ok((auth_msg, rd1)) ->
+      connect_finish(sock, rbuf, rd1, cfg, auth_msg)
     end
   end
 end
@@ -415,9 +451,50 @@ end
 fn close(conn) do
   let _ = send_msg(conn.sock, Terminate)
   let _ = Socket.close(conn.sock)
+  let _ = match conn.rbuf do
+    Some(table) -> Vault.close(table)
+    None -> ()
+  end
   match conn.stmts do
   Some(table) -> Vault.close(table)
   None -> ()
+  end
+end
+
+-- ---- Reading an exchange's reply ----
+
+--- The reader one exchange (a query and its reply, up to ReadyForQuery)
+--- reads with: buffered, starting from any bytes the previous exchange read
+--- past its end, or unbuffered when the connection has no `rbuf` table.
+--- Taking the pending bytes removes them from the table, so they are read
+--- once.
+fn begin_reader(conn) do
+  match conn.rbuf do
+  None -> Unbuffered
+  Some(table) ->
+    match Vault.get(table, "pending") do
+    None -> Buffered(empty_buf())
+    Some(bytes) -> do
+      let _ = Vault.drop(table, "pending")
+      Buffered(buf_of(Bytes.from_string(bytes)))
+    end
+    end
+  end
+end
+
+--- Ends an exchange read with `rd` (at its ReadyForQuery): bytes it read past
+--- the end are kept in the connection's `rbuf` table for the next exchange.
+--- Nothing is written when there are none, the usual case.
+fn park_reader(conn, rd) do
+  match (conn.rbuf, rd) do
+  (Some(table), Buffered(rb)) ->
+    if buffered_len(rb) > 0 do
+      let _ = Vault.set(table, "pending", Bytes.to_string(leftover(rb)))
+      ()
+    else
+      ()
+    end
+  _ -> ()
   end
 end
 
@@ -447,36 +524,41 @@ fn sq_row_to_strings(cells) do
   go(cells, Nil)
 end
 
-pfn sq_recv(fd, columns, rows, tag) do
-  match recv_msg(fd) do
+pfn sq_recv(conn, rd, columns, rows, tag) do
+  match read_msg(conn.sock, rd) do
   Err(e) -> Err(e)
-  Ok(msg) ->
+  Ok((msg, rd1)) ->
     match msg do
     RowDescription(fields) ->
-      sq_recv(fd, sq_map_field_names(fields, Nil), Nil, tag)
+      sq_recv(conn, rd1, sq_map_field_names(fields, Nil), Nil, tag)
     DataRow(cells) ->
-      sq_recv(fd, columns, Cons(sq_row_to_strings(cells), rows), tag)
+      sq_recv(conn, rd1, columns, Cons(sq_row_to_strings(cells), rows), tag)
     CommandComplete(t) ->
-      sq_recv(fd, columns, rows, t)
+      sq_recv(conn, rd1, columns, rows, t)
     EmptyQueryResponse ->
-      sq_recv(fd, columns, rows, "")
+      sq_recv(conn, rd1, columns, rows, "")
     ErrorResponse(fields) ->
-      sq_drain_error(fd, fields.message)
+      sq_drain_error(conn, rd1, fields.message)
     NoticeResponse(_) ->
-      sq_recv(fd, columns, rows, tag)
-    ReadyForQuery(_) ->
+      sq_recv(conn, rd1, columns, rows, tag)
+    ReadyForQuery(_) -> do
+      park_reader(conn, rd1)
       Ok({ columns: columns, rows: List.reverse(rows), tag: tag })
+    end
     _ ->
-      sq_recv(fd, columns, rows, tag)
+      sq_recv(conn, rd1, columns, rows, tag)
     end
   end
 end
 
-pfn sq_drain_error(fd, error_msg) do
-  match recv_msg(fd) do
-  Err(e)               -> Err(e)
-  Ok(ReadyForQuery(_)) -> Err(error_msg)
-  Ok(_)                -> sq_drain_error(fd, error_msg)
+pfn sq_drain_error(conn, rd, error_msg) do
+  match read_msg(conn.sock, rd) do
+  Err(e)                      -> Err(e)
+  Ok((ReadyForQuery(_), rd1)) -> do
+    park_reader(conn, rd1)
+    Err(error_msg)
+  end
+  Ok((_, rd1))                -> sq_drain_error(conn, rd1, error_msg)
   end
 end
 
@@ -487,7 +569,7 @@ end
 fn simple_query(conn, sql) do
   match send_msg(conn.sock, SimpleQuery(sql)) do
   Err(e) -> Err("simple_query send: " ++ e)
-  Ok(_)  -> sq_recv(conn.sock, Nil, Nil, "")
+  Ok(_)  -> sq_recv(conn, begin_reader(conn), Nil, Nil, "")
   end
 end
 
@@ -525,42 +607,47 @@ pfn ep_error_message(e) do
   end
 end
 
-pfn ep_recv(sock, columns, rows, tag) do
-  match recv_msg(sock) do
+pfn ep_recv(conn, rd, columns, rows, tag) do
+  match read_msg(conn.sock, rd) do
   Err(e) -> Err(EpIo(e))
-  Ok(msg) ->
+  Ok((msg, rd1)) ->
     match msg do
     RowDescription(fields) ->
-      ep_recv(sock, sq_map_field_names(fields, Nil), Nil, tag)
+      ep_recv(conn, rd1, sq_map_field_names(fields, Nil), Nil, tag)
     DataRow(cells) ->
-      ep_recv(sock, columns, Cons(sq_row_to_strings(cells), rows), tag)
+      ep_recv(conn, rd1, columns, Cons(sq_row_to_strings(cells), rows), tag)
     CommandComplete(t) ->
-      ep_recv(sock, columns, rows, t)
+      ep_recv(conn, rd1, columns, rows, t)
     EmptyQueryResponse ->
-      ep_recv(sock, columns, rows, "")
+      ep_recv(conn, rd1, columns, rows, "")
     ErrorResponse(fields) ->
-      ep_drain_error(sock, fields.code, fields.message)
-    ReadyForQuery(_) ->
+      ep_drain_error(conn, rd1, fields.code, fields.message)
+    ReadyForQuery(_) -> do
+      park_reader(conn, rd1)
       Ok({ columns: columns, rows: List.reverse(rows), tag: tag })
+    end
     _ ->
       -- ParseComplete, BindComplete, CloseComplete, NoData, NoticeResponse.
-      ep_recv(sock, columns, rows, tag)
+      ep_recv(conn, rd1, columns, rows, tag)
     end
   end
 end
 
-pfn ep_drain_error(sock, code, error_msg) do
-  match recv_msg(sock) do
-  Err(e)                    -> Err(EpIo(e))
-  Ok(ReadyForQuery(status)) -> Err(EpServer(code, error_msg, status))
-  Ok(_)                     -> ep_drain_error(sock, code, error_msg)
+pfn ep_drain_error(conn, rd, code, error_msg) do
+  match read_msg(conn.sock, rd) do
+  Err(e)                           -> Err(EpIo(e))
+  Ok((ReadyForQuery(status), rd1)) -> do
+    park_reader(conn, rd1)
+    Err(EpServer(code, error_msg, status))
+  end
+  Ok((_, rd1))                     -> ep_drain_error(conn, rd1, code, error_msg)
   end
 end
 
-pfn ep_run(sock, msgs, columns) do
-  match ep_send_all(sock, msgs) do
+pfn ep_run(conn, msgs, columns) do
+  match ep_send_all(conn.sock, msgs) do
   Err(e) -> Err(EpIo("exec_prepared send: " ++ e))
-  Ok(_)  -> ep_recv(sock, columns, Nil, "")
+  Ok(_)  -> ep_recv(conn, begin_reader(conn), columns, Nil, "")
   end
 end
 
@@ -587,7 +674,7 @@ pfn exec_unnamed(conn, sql, params) do
     Execute("", 0),
     Sync
   ]
-  match ep_run(conn.sock, msgs, Nil) do
+  match ep_run(conn, msgs, Nil) do
   Ok(r)  -> Ok(r)
   Err(e) -> Err(ep_error_message(e))
   end
@@ -611,7 +698,7 @@ pfn exec_miss(conn, table, sql, params) do
       Execute("", 0),
       Sync
     ]
-    match ep_run(conn.sock, msgs, Nil) do
+    match ep_run(conn, msgs, Nil) do
     Ok(r) -> do
       let _ = Vault.set(table, sql, { name: name, columns: r.columns })
       Ok(r)
@@ -629,7 +716,7 @@ end
 -- aborted the transaction, so the error is returned.
 pfn exec_hit(conn, table, sql, params, entry) do
   let msgs = [Bind("", entry.name, params), Execute("", 0), Sync]
-  match ep_run(conn.sock, msgs, entry.columns) do
+  match ep_run(conn, msgs, entry.columns) do
   Ok(r) -> Ok(r)
   Err(EpServer(code, msg, status)) ->
     if code == "26000" || code == "0A000" do
