@@ -12,6 +12,10 @@ needs IO.Mut
 needs IO.Clock
 needs IO.Process
 needs IO.NetListen
+-- Not used here: forge test charges the Task.async closures in
+-- test_pool_live.march to this module (no `mod` wrapper), and the build's
+-- capability check then rejects it without this line.
+needs IO.Spawn
 
 import Connection
 import Db

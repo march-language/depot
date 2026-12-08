@@ -119,30 +119,44 @@ mod Pool do
 
   -- ---- Pool actor ----
   -- State fields (alphabetical order for actor_get_int indexing):
-  --   0: checked_out : Int
-  --   1: config      : Option(PoolConfig)
-  --   2: idle        : List(DbConn)
-  --   3: idle_count  : Int
+  --   0: checked_out  : Int
+  --   1: config       : Option(PoolConfig)
+  --   2: idle         : List(DbConn)
+  --   3: idle_count   : Int
+  --   4: next_wait_id : Int
+  --   5: waiters      : List(Waiter)
+
+  -- A checkout waiting for a connection: how to answer it (a closure over
+  -- its retained reply-ref, as stdlib NodeQueue holds one) and the id its
+  -- expiry timer names. Each waiter is answered exactly once, which
+  -- actor_reply_retain requires.
+  type Waiter = { id : Int, answer : Result(DbConn, String) -> Unit }
 
   type PoolState = {
     checked_out : Int,
     config : Option(PoolConfig),
     idle : List(DbConn),
-    idle_count : Int
+    idle_count : Int,
+    next_wait_id : Int,
+    waiters : List(Waiter)
   }
 
   actor Pool do
     state {
-      checked_out : Int,
-      config      : Option(PoolConfig),
-      idle        : List(DbConn),
-      idle_count  : Int
+      checked_out  : Int,
+      config       : Option(PoolConfig),
+      idle         : List(DbConn),
+      idle_count   : Int,
+      next_wait_id : Int,
+      waiters      : List(Waiter)
     }
     init {
       checked_out: 0,
       config: None,
       idle: Nil,
-      idle_count: 0
+      idle_count: 0,
+      next_wait_id: 0,
+      waiters: Nil
     }
 
     -- Initialises the pool with a config and pre-connects min_size connections.
@@ -152,6 +166,10 @@ mod Pool do
 
     -- actor_call reads only the tag from the message; reply_to is injected by
     -- the runtime as field[0], so the handler receives it here as a parameter.
+    -- Replies Ok(conn) or Err(reason). When all max_size connections are
+    -- checked out it doesn't reply yet: the checkout joins the waiters, and
+    -- gets the next connection checked in or discarded, or "no connection
+    -- available" when its WaitExpired timer fires.
     on Checkout(reply_to) do
       let result = handle_checkout(state)
       -- Bind the new state to a local before returning it. A handler whose final
@@ -160,23 +178,44 @@ mod Pool do
       -- checkout left idle/checked_out unchanged and handed out already-owned
       -- connections, corrupting the heap on first use.
       let new_state = result.new_state
-      let _ = actor_reply(reply_to, result.conn)
+      match result.conn do
+      Err("exhausted") -> enqueue_waiter(new_state, reply_to, self())
+      reply -> do
+        let _ = actor_reply(reply_to, reply)
+        new_state
+      end
+      end
+    end
+
+    -- Like Checkout, but a full pool replies "no connection available" at once.
+    on TryCheckout(reply_to) do
+      let result = handle_checkout(state)
+      let new_state = result.new_state
+      let reply =
+        match result.conn do
+        Err("exhausted") -> Err("no connection available")
+        other -> other
+        end
+      let _ = actor_reply(reply_to, reply)
       new_state
     end
 
-    -- Returns a connection to the idle pool.
+    -- A waiting checkout's time is up, unless it was served already.
+    on WaitExpired(id : Int) do
+      expire_waiter(state, id)
+    end
+
+    -- Returns a connection: to the oldest waiting checkout, else to the idle pool.
     on Checkin(conn : DbConn) do
-      { state with
-        idle: Cons(conn, state.idle),
-        idle_count: state.idle_count + 1,
-        checked_out: state.checked_out - 1 }
+      handle_checkin(state, conn)
     end
 
     -- A checked-out connection the caller closed instead of returning (it
-    -- broke, or a callback panicked mid-use). The next checkout that finds
-    -- the idle list empty connects a new one.
+    -- broke, or a callback panicked mid-use). A waiting checkout gets a new
+    -- connection in its place; otherwise the next checkout that finds the
+    -- idle list empty connects one.
     on Discarded() do
-      { state with checked_out: state.checked_out - 1 }
+      handle_discarded(state)
     end
 
     -- Pings all idle connections and replenishes to min_size.
@@ -187,10 +226,99 @@ mod Pool do
       { state with idle: new_idle, idle_count: new_n }
     end
 
-    -- Closes all idle connections.
+    -- Closes all idle connections and turns away every waiting checkout.
     on Shutdown() do
       let _ = close_all(state.idle)
-      { state with idle: Nil, idle_count: 0 }
+      let _ = refuse_waiters(state.waiters)
+      { state with idle: Nil, idle_count: 0, waiters: Nil }
+    end
+  end
+
+  -- How long a checkout waits in the queue. The caller's actor_call allows
+  -- call_timeout_ms(), 3 s more, so the pool always answers a waiter (with a
+  -- connection or with "no connection available") while it is still
+  -- listening: a reply to a caller that already gave up is dropped, and a
+  -- connection in it would be lost.
+  fn wait_ms() do
+    default_checkout_wait_ms()
+  end
+
+  fn call_timeout_ms() do
+    default_checkout_wait_ms() + 3000
+  end
+
+  fn enqueue_waiter(state : PoolState, reply_to, me) do
+    let id = state.next_wait_id
+    let _ = actor_send_after(me, WaitExpired(id), wait_ms())
+    -- The reply-ref is freed with the message unless retained; answering it
+    -- on a later turn would then be a use-after-free.
+    let r = actor_reply_retain(reply_to)
+    let w = { id: id, answer: fn reply -> actor_reply(r, reply) }
+    { state with next_wait_id: id + 1, waiters: List.append(state.waiters, [w]) }
+  end
+
+  fn expire_waiter(state : PoolState, id : Int) do
+    match List.find(state.waiters, fn w -> w.id == id) do
+    None -> state
+    Some(w) -> do
+      let _ = answer(w, Err("no connection available"))
+      { state with waiters: List.filter(state.waiters, fn x -> x.id != id) }
+    end
+    end
+  end
+
+  fn handle_checkin(state : PoolState, conn) do
+    match state.waiters do
+    Cons(w, rest) -> do
+      -- Handed straight on: it stays checked out, now by the waiter.
+      let _ = answer(w, Ok(conn))
+      { state with waiters: rest }
+    end
+    Nil -> do
+      { state with
+        idle: Cons(conn, state.idle),
+        idle_count: state.idle_count + 1,
+        checked_out: state.checked_out - 1 }
+    end
+    end
+  end
+
+  fn handle_discarded(state : PoolState) do
+    match state.waiters do
+    Nil -> { state with checked_out: state.checked_out - 1 }
+    Cons(w, rest) -> do
+      match state.config do
+      None -> { state with checked_out: state.checked_out - 1 }
+      Some(cfg) -> do
+        match Connection.connect(cfg.conn_config) do
+        Ok(new_conn) -> do
+          -- The new connection takes the discarded one's place.
+          let _ = answer(w, Ok(Db.from_postgres(new_conn)))
+          { state with waiters: rest }
+        end
+        Err(e) -> do
+          let _ = answer(w, Err("connect failed: " ++ e))
+          { state with waiters: rest, checked_out: state.checked_out - 1 }
+        end
+        end
+      end
+      end
+    end
+    end
+  end
+
+  fn answer(w : Waiter, reply) do
+    let f = w.answer
+    f(reply)
+  end
+
+  fn refuse_waiters(waiters) do
+    match waiters do
+    Nil -> ()
+    Cons(w, rest) -> do
+      let _ = answer(w, Err("pool shut down"))
+      refuse_waiters(rest)
+    end
     end
   end
 
@@ -205,15 +333,17 @@ mod Pool do
     end
   end
 
-  -- Returns {conn: Option(DbConn), new_state: PoolState}.
+  -- Returns {conn: Result(DbConn, String), new_state: PoolState}. The error is
+  -- "exhausted" when every connection is checked out, so checkout can tell a
+  -- full pool (worth waiting for) from a failure (not worth waiting for).
   fn handle_checkout(state : PoolState) do
     match state.config do
-    None -> { conn: None, new_state: state }
+    None -> { conn: Err("pool not initialised"), new_state: state }
     Some(cfg) -> do
       match state.idle do
       Cons(conn, rest) -> do
         {
-          conn: Some(conn),
+          conn: Ok(conn),
           new_state: { state with idle: rest, idle_count: state.idle_count - 1, checked_out: state.checked_out + 1 }
         }
       end
@@ -222,14 +352,14 @@ mod Pool do
           match Connection.connect(cfg.conn_config) do
           Ok(new_conn) -> do
             {
-              conn: Some(Db.from_postgres(new_conn)),
+              conn: Ok(Db.from_postgres(new_conn)),
               new_state: { state with checked_out: state.checked_out + 1 }
             }
           end
-          Err(_) -> { conn: None, new_state: state }
+          Err(e) -> { conn: Err("connect failed: " ++ e), new_state: state }
           end
         else
-          { conn: None, new_state: state }
+          { conn: Err("exhausted"), new_state: state }
         end
       end
       end
@@ -249,26 +379,49 @@ mod Pool do
     pool
   end
 
+  --- How long `checkout` waits for a connection when all `max_size` are
+  --- checked out, in milliseconds.
+  ---
+  --- march> default_checkout_wait_ms()
+  --- 2000
+  fn default_checkout_wait_ms() do
+    2000
+  end
+
   --- Checks out a connection from the pool.
   ---
-  --- Connects a new connection if the idle list is empty and the pool has capacity.
-  --- Returns `Ok(DbConn)` or `Err(String)` if no connection is available.
+  --- Connects a new connection if the idle list is empty and the pool has
+  --- capacity. When all `max_size` connections are checked out, the checkout
+  --- waits in a queue, first come first served, for up to
+  --- `default_checkout_wait_ms()`: the next connection checked in (or a new
+  --- one replacing a discarded one) goes straight to the oldest waiter.
+  --- Returns `Ok(DbConn)`, or `Err(String)`: `"no connection available"`
+  --- when the wait ran out, or the reason a new connection couldn't be opened.
   ---
-  --- Uses actor_call (synchronous) via Task.async so the caller blocks until
-  --- the pool actor processes the request.  `Checkout(0)` passes typechecking
-  --- (Checkout is 1-arg from the handler definition); the runtime reads only
-  --- the tag and discards all fields, injecting reply_to itself as field[0].
+  --- A full pool used to fail the checkout at once, and callers that fell
+  --- back to opening their own connection turned a burst of requests into a
+  --- burst of new connections, until the server refused them.
   fn checkout(pool) do
+    call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
+  end
+
+  --- Like `checkout`, but fails at once with `"no connection available"`
+  --- when all `max_size` connections are checked out (the behaviour of
+  --- `checkout` before 0.5.0).
+  fn try_checkout(pool) do
+    call_pool(fn () -> actor_call(pool, TryCheckout(0), 5000))
+  end
+
+  -- Runs one request to the pool actor in a task, so the caller blocks until
+  -- the actor answers. `Checkout(0)` passes typechecking (Checkout is 1-arg
+  -- from the handler definition); the runtime reads only the tag and discards
+  -- all fields, injecting reply_to itself as field[0].
+  fn call_pool(call) do
     let t =
       Authority.must(Task.async(fn () ->
-        match actor_call(pool, Checkout(0), 5000) do
+        match call() do
         Err(e) -> Err("pool actor: " ++ e)
-        Ok(maybe_conn) -> do
-          match maybe_conn do
-          None -> Err("no connection available")
-          Some(conn) -> Ok(conn)
-          end
-        end
+        Ok(reply) -> reply
         end
       ))
     task_await_unwrap(t)
