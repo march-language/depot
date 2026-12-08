@@ -1,5 +1,13 @@
 -- depot/lib/pool.march
 -- Actor-based connection pool for PostgreSQL connections.
+--
+-- Idle connections live in a per-pool Vault table, not in the actor's state,
+-- so the common checkout (a connection is free) and checkin (nobody is
+-- waiting) are a few Vault operations on the caller's own thread: no task,
+-- no message to the actor, no cross-thread wait. The actor owns everything
+-- else: opening connections up to max_size, the queue of waiting checkouts
+-- and its timeouts, replacing discarded connections, health checks, and
+-- shutdown. See "Shared idle slots" below for the protocol.
 
 mod Pool do
 
@@ -48,6 +56,113 @@ mod Pool do
     total_size : Int
   }
 
+  -- ---- Shared idle slots ----
+  --
+  -- A pool's idle connections are kept in its Vault table under the keys
+  -- "c0" .. "c<max_size - 1>", at most one per key, so a connection is in a
+  -- slot or checked out, never both. Taking slot i first claims the key
+  -- "k<i>" with `put_new` (atomic), then reads and drops "c<i>", then
+  -- releases "k<i>": two takers can never both get the connection in a
+  -- slot. Returning a connection is one `put_new` into the first empty
+  -- slot, which needs no claim (an occupied slot refuses it). There are as
+  -- many slots as the pool has connections at most, so a free one exists.
+  --
+  -- The key "w" is set while a checkout is waiting in the actor's queue (and
+  -- for good after shutdown). A checkin parks its connection first and reads
+  -- "w" second; the actor sets "w" first and looks in the slots second. So a
+  -- connection checked in while a checkout queues is either seen by the
+  -- actor or followed by a Poke, never stranded in a slot while someone
+  -- waits.
+
+  --- What a pool's Vault table holds: an idle connection in a slot, or a
+  --- marker (a slot claim, or the waiters flag).
+  type PoolSlot = SlotConn(DbConn) | SlotMark
+
+  fn slot_key(i) do
+    "c" ++ int_to_string(i)
+  end
+
+  fn claim_key(i) do
+    "k" ++ int_to_string(i)
+  end
+
+  fn table_name(id) do
+    "depot.pool." ++ int_to_string(id)
+  end
+
+  -- Takes the connection in slot i, if there is one and no other taker has
+  -- it claimed.
+  fn take_slot(table, i) do
+    if Vault.has(table, slot_key(i)) do
+      if Vault.put_new(table, claim_key(i), SlotMark) do
+        -- Drop the slot only if it held a connection: an empty slot can be
+        -- filled by a checkin at any moment (put_new needs no claim), and
+        -- dropping it then would lose that connection.
+        let got =
+          match Vault.get(table, slot_key(i)) do
+          Some(SlotConn(conn)) -> do
+            let _ = Vault.drop(table, slot_key(i))
+            Some(conn)
+          end
+          _ -> None
+          end
+        let _ = Vault.drop(table, claim_key(i))
+        got
+      else
+        None
+      end
+    else
+      None
+    end
+  end
+
+  --- Takes an idle connection out of the first of `n` slots that has one.
+  fn take_idle(table, n) do
+    fn go(i) do
+      if i >= n do
+        None
+      else
+        match take_slot(table, i) do
+        Some(conn) -> Some(conn)
+        None -> go(i + 1)
+        end
+      end
+    end
+    go(0)
+  end
+
+  --- Parks `conn` in the first empty one of `n` slots. False if all are full.
+  fn put_idle(table, n, conn) do
+    fn go(i) do
+      if i >= n do
+        false
+      else
+        if Vault.put_new(table, slot_key(i), SlotConn(conn)) do true else go(i + 1) end
+      end
+    end
+    go(0)
+  end
+
+  --- How many of `n` slots hold a connection.
+  fn count_idle(table, n) do
+    fn go(i, acc) do
+      if i >= n do
+        acc
+      else
+        go(i + 1, if Vault.has(table, slot_key(i)) do acc + 1 else acc end)
+      end
+    end
+    go(0, 0)
+  end
+
+  -- Takes every idle connection out of the slots.
+  fn take_all_idle(table, n, acc) do
+    match take_idle(table, n) do
+    None -> acc
+    Some(conn) -> take_all_idle(table, n, Cons(conn, acc))
+    end
+  end
+
   -- ---- Pool actor helper pfns ----
 
   fn list_len(lst) do
@@ -60,34 +175,52 @@ mod Pool do
     go(lst, 0)
   end
 
-  fn rev_conns_acc(lst, acc) do
-    match lst do
-    Nil -> acc
-    Cons(x, rest) -> rev_conns_acc(rest, Cons(x, acc))
+  fn open_conn(conn_cfg) do
+    match Connection.connect(conn_cfg) do
+    Ok(conn) -> Ok(Db.from_postgres(Connection.enable_statement_cache(conn)))
+    Err(e) -> Err(e)
     end
   end
 
-  fn warm_up(conn_cfg, target, acc, count) do
-    if count >= target do
-      acc
+  -- Opens connections until `target` exist, parking each in a slot.
+  -- Returns how many there are now. A failed connect is not retried here.
+  fn fill_to(table, n, conn_cfg, total, target, attempts) do
+    if total >= target || attempts <= 0 do
+      total
     else
-      match Connection.connect(conn_cfg) do
-      Ok(conn) -> warm_up(conn_cfg, target, Cons(Db.from_postgres(Connection.enable_statement_cache(conn)), acc), count + 1)
-      Err(_) -> warm_up(conn_cfg, target, acc, count + 1)
+      match open_conn(conn_cfg) do
+      Ok(conn) ->
+        if put_idle(table, n, conn) do
+          fill_to(table, n, conn_cfg, total + 1, target, attempts - 1)
+        else
+          do
+            let _ = Db.close(conn)
+            total
+          end
+        end
+      Err(_) -> fill_to(table, n, conn_cfg, total, target, attempts - 1)
       end
     end
   end
 
-  fn ping_conns(conns, acc) do
+  -- Pings each connection; parks the ones that answer, closes the rest.
+  -- Returns how many were closed.
+  fn ping_and_park(table, n, conns, closed) do
     match conns do
-    Nil -> rev_conns_acc(acc, [])
+    Nil -> closed
     Cons(conn, rest) -> do
-      match Db.ping(conn) do
-      Ok(_) -> ping_conns(rest, Cons(conn, acc))
-      Err(_) -> do
-        let _ = Db.close(conn)
-        ping_conns(rest, acc)
-      end
+      let healthy =
+        match Db.ping(conn) do
+        Ok(_) -> put_idle(table, n, conn)
+        Err(_) -> false
+        end
+      if healthy do
+        ping_and_park(table, n, rest, closed)
+      else
+        do
+          let _ = Db.close(conn)
+          ping_and_park(table, n, rest, closed + 1)
+        end
       end
     end
     end
@@ -103,16 +236,23 @@ mod Pool do
     end
   end
 
-  fn replenish_idle(cfg_opt, healthy) do
-    match cfg_opt do
-    None -> healthy
-    Some(cfg) -> do
-      let n = list_len(healthy)
-      let deficit = cfg.min_size - n
-      if deficit > 0 do
-        warm_up(cfg.conn_config, deficit, healthy, 0)
-      else
-        healthy
+  -- A process-wide counter names each pool's table.
+  fn next_pool_id() do
+    let opened : Result(Vault(Int), CapError) = Vault.open("depot.pool.ids")
+    match opened do
+    Ok(ids) -> Some(Vault.incr(ids, "next", 1))
+    Err(_) -> None
+    end
+  end
+
+  fn new_pool_table() do
+    match next_pool_id() do
+    None -> None
+    Some(id) -> do
+      let opened : Result(Vault(PoolSlot), CapError) = Vault.new(table_name(id))
+      match opened do
+      Ok(table) -> Some((id, table))
+      Err(_) -> None
       end
     end
     end
@@ -120,12 +260,15 @@ mod Pool do
 
   -- ---- Pool actor ----
   -- State fields (alphabetical order for actor_get_int indexing):
-  --   0: checked_out  : Int
+  --   0: closed       : Bool
   --   1: config       : Option(PoolConfig)
-  --   2: idle         : List(DbConn)
-  --   3: idle_count   : Int
-  --   4: next_wait_id : Int
-  --   5: waiters      : List(Waiter)
+  --   2: id           : Int   (names the table; 0 until PoolInit)
+  --   3: next_wait_id : Int
+  --   4: slots        : Int   (max_size; 0 until PoolInit)
+  --   5: table        : Option(Vault(PoolSlot))
+  --   6: total        : Int   (open connections: idle + checked out)
+  --   7: waiters      : List(Waiter)
+  --   8: waiting      : Int   (length of waiters)
 
   -- A checkout waiting for a connection: how to answer it (a closure over
   -- its retained reply-ref, as stdlib NodeQueue holds one) and the id its
@@ -134,30 +277,39 @@ mod Pool do
   type Waiter = { id : Int, answer : Result(DbConn, String) -> Unit }
 
   type PoolState = {
-    checked_out : Int,
+    closed : Bool,
     config : Option(PoolConfig),
-    idle : List(DbConn),
-    idle_count : Int,
+    id : Int,
     next_wait_id : Int,
-    waiters : List(Waiter)
+    slots : Int,
+    table : Option(Vault(PoolSlot)),
+    total : Int,
+    waiters : List(Waiter),
+    waiting : Int
   }
 
   actor Pool do
     state {
-      checked_out  : Int,
+      closed       : Bool,
       config       : Option(PoolConfig),
-      idle         : List(DbConn),
-      idle_count   : Int,
+      id           : Int,
       next_wait_id : Int,
-      waiters      : List(Waiter)
+      slots        : Int,
+      table        : Option(Vault(PoolSlot)),
+      total        : Int,
+      waiters      : List(Waiter),
+      waiting      : Int
     }
     init {
-      checked_out: 0,
+      closed: false,
       config: None,
-      idle: Nil,
-      idle_count: 0,
+      id: 0,
       next_wait_id: 0,
-      waiters: Nil
+      slots: 0,
+      table: None,
+      total: 0,
+      waiters: Nil,
+      waiting: 0
     }
 
     -- Initialises the pool with a config and pre-connects min_size connections.
@@ -165,6 +317,7 @@ mod Pool do
       handle_pool_init(state, cfg)
     end
 
+    -- A checkout that found no idle connection on the caller's side.
     -- actor_call reads only the tag from the message; reply_to is injected by
     -- the runtime as field[0], so the handler receives it here as a parameter.
     -- Replies Ok(conn) or Err(reason). When all max_size connections are
@@ -206,32 +359,33 @@ mod Pool do
       expire_waiter(state, id)
     end
 
-    -- Returns a connection: to the oldest waiting checkout, else to the idle pool.
+    -- Returns a connection the caller could not park in a slot itself.
     on Checkin(conn : DbConn) do
       handle_checkin(state, conn)
     end
 
+    -- A connection was parked while checkouts were waiting (or after
+    -- shutdown): hand idle connections to the waiters.
+    on Poke() do
+      handle_poke(state)
+    end
+
     -- A checked-out connection the caller closed instead of returning (it
     -- broke, or a callback panicked mid-use). A waiting checkout gets a new
-    -- connection in its place; otherwise the next checkout that finds the
-    -- idle list empty connects one.
+    -- connection in its place; otherwise the next checkout that finds no
+    -- idle connection connects one.
     on Discarded() do
       handle_discarded(state)
     end
 
     -- Pings all idle connections and replenishes to min_size.
     on PoolPing() do
-      let healthy  = ping_conns(state.idle, Nil)
-      let new_idle = replenish_idle(state.config, healthy)
-      let new_n    = list_len(new_idle)
-      { state with idle: new_idle, idle_count: new_n }
+      handle_ping(state)
     end
 
     -- Closes all idle connections and turns away every waiting checkout.
     on Shutdown() do
-      let _ = close_all(state.idle)
-      let _ = refuse_waiters(state.waiters)
-      { state with idle: Nil, idle_count: 0, waiters: Nil }
+      handle_shutdown(state)
     end
   end
 
@@ -248,6 +402,62 @@ mod Pool do
     default_checkout_wait_ms() + 3000
   end
 
+  fn state_take_idle(state : PoolState) do
+    match state.table do
+    None -> None
+    Some(table) -> take_idle(table, state.slots)
+    end
+  end
+
+  -- Parks `conn` as idle. If it can't be (no table, or every slot full) the
+  -- connection is closed and no longer counted.
+  fn state_park(state : PoolState, conn) do
+    let parked =
+      match state.table do
+      None -> false
+      Some(table) -> put_idle(table, state.slots, conn)
+      end
+    if parked do
+      state
+    else
+      do
+        let _ = Db.close(conn)
+        { state with total: state.total - 1 }
+      end
+    end
+  end
+
+  -- Keeps the "w" flag in step with the queue (always set once closed).
+  fn sync_waiting_flag(state : PoolState) do
+    let _ =
+      match state.table do
+      None -> ()
+      Some(table) ->
+        if state.closed || state.waiting > 0 do
+          Vault.set(table, "w", SlotMark)
+        else
+          Vault.drop(table, "w")
+        end
+      end
+    state
+  end
+
+  -- Hands idle connections to waiters, oldest first, while there are both.
+  fn serve_waiters(state : PoolState) do
+    match state.waiters do
+    Nil -> sync_waiting_flag(state)
+    Cons(w, rest) -> do
+      match state_take_idle(state) do
+      None -> state
+      Some(conn) -> do
+        let _ = answer(w, Ok(conn))
+        serve_waiters({ state with waiters: rest, waiting: state.waiting - 1 })
+      end
+      end
+    end
+    end
+  end
+
   fn enqueue_waiter(state : PoolState, reply_to, me) do
     let id = state.next_wait_id
     let _ = actor_send_after(me, WaitExpired(id), wait_ms())
@@ -255,7 +465,15 @@ mod Pool do
     -- on a later turn would then be a use-after-free.
     let r = actor_reply_retain(reply_to)
     let w = { id: id, answer: fn reply -> actor_reply(r, reply) }
-    { state with next_wait_id: id + 1, waiters: List.append(state.waiters, [w]) }
+    let queued = {
+      state with
+      next_wait_id: id + 1,
+      waiters: List.append(state.waiters, [w]),
+      waiting: state.waiting + 1
+    }
+    -- Flag first, look second: a connection parked before the flag was set
+    -- is found here; one parked after it comes with a Poke.
+    serve_waiters(sync_waiting_flag(queued))
   end
 
   fn expire_waiter(state : PoolState, id : Int) do
@@ -263,49 +481,97 @@ mod Pool do
     None -> state
     Some(w) -> do
       let _ = answer(w, Err("no connection available"))
-      { state with waiters: List.filter(state.waiters, fn x -> x.id != id) }
+      let rest = List.filter(state.waiters, fn x -> x.id != id)
+      sync_waiting_flag({ state with waiters: rest, waiting: state.waiting - 1 })
     end
     end
   end
 
   fn handle_checkin(state : PoolState, conn) do
-    match state.waiters do
-    Cons(w, rest) -> do
-      -- Handed straight on: it stays checked out, now by the waiter.
-      let _ = answer(w, Ok(conn))
-      { state with waiters: rest }
+    if state.closed do
+      do
+        let _ = Db.close(conn)
+        { state with total: state.total - 1 }
+      end
+    else
+      match state.waiters do
+      Cons(w, rest) -> do
+        -- Handed straight on: it stays checked out, now by the waiter.
+        let _ = answer(w, Ok(conn))
+        sync_waiting_flag({ state with waiters: rest, waiting: state.waiting - 1 })
+      end
+      Nil -> state_park(state, conn)
+      end
     end
-    Nil -> do
-      { state with
-        idle: Cons(conn, state.idle),
-        idle_count: state.idle_count + 1,
-        checked_out: state.checked_out - 1 }
+  end
+
+  fn handle_poke(state : PoolState) do
+    if state.closed do
+      drain_idle(state)
+    else
+      serve_waiters(state)
+    end
+  end
+
+  -- Closes every idle connection.
+  fn drain_idle(state : PoolState) do
+    match state.table do
+    None -> state
+    Some(table) -> do
+      let conns = take_all_idle(table, state.slots, Nil)
+      let _ = close_all(conns)
+      { state with total: state.total - list_len(conns) }
     end
     end
   end
 
   fn handle_discarded(state : PoolState) do
-    match state.waiters do
-    Nil -> { state with checked_out: state.checked_out - 1 }
-    Cons(w, rest) -> do
-      match state.config do
-      None -> { state with checked_out: state.checked_out - 1 }
-      Some(cfg) -> do
-        match Connection.connect(cfg.conn_config) do
+    let fewer = { state with total: state.total - 1 }
+    match (fewer.waiters, fewer.config) do
+    (Cons(w, rest), Some(cfg)) ->
+      if fewer.closed do
+        fewer
+      else
+        match open_conn(cfg.conn_config) do
         Ok(new_conn) -> do
           -- The new connection takes the discarded one's place.
-          let _ = answer(w, Ok(Db.from_postgres(Connection.enable_statement_cache(new_conn))))
-          { state with waiters: rest }
+          let _ = answer(w, Ok(new_conn))
+          sync_waiting_flag({ fewer with waiters: rest, waiting: fewer.waiting - 1, total: fewer.total + 1 })
         end
         Err(e) -> do
           let _ = answer(w, Err("connect failed: " ++ e))
-          { state with waiters: rest, checked_out: state.checked_out - 1 }
+          sync_waiting_flag({ fewer with waiters: rest, waiting: fewer.waiting - 1 })
         end
         end
       end
+    _ -> fewer
+    end
+  end
+
+  fn handle_ping(state : PoolState) do
+    match (state.table, state.config) do
+    (Some(table), Some(cfg)) ->
+      if state.closed do
+        state
+      else
+        do
+          let idle = take_all_idle(table, state.slots, Nil)
+          let dropped = ping_and_park(table, state.slots, idle, 0)
+          let healthy_total = state.total - dropped
+          let target = if cfg.min_size < cfg.max_size do cfg.min_size else cfg.max_size end
+          let new_total = fill_to(table, state.slots, cfg.conn_config, healthy_total, target, target - healthy_total)
+          serve_waiters({ state with total: new_total })
+        end
       end
+    _ -> state
     end
-    end
+  end
+
+  fn handle_shutdown(state : PoolState) do
+    let closing = sync_waiting_flag({ state with closed: true })
+    let drained = drain_idle(closing)
+    let _ = refuse_waiters(drained.waiters)
+    { drained with waiters: Nil, waiting: 0 }
   end
 
   fn answer(w : Waiter, reply) do
@@ -327,9 +593,16 @@ mod Pool do
     match state.config do
     Some(_) -> state
     None -> do
-      let conns = warm_up(cfg.conn_config, cfg.min_size, [], 0)
-      let n = list_len(conns)
-      { state with config: Some(cfg), idle: conns, idle_count: n }
+      match new_pool_table() do
+      Some((id, table)) -> do
+        let target = if cfg.min_size < cfg.max_size do cfg.min_size else cfg.max_size end
+        let n = fill_to(table, cfg.max_size, cfg.conn_config, 0, target, target)
+        { state with config: Some(cfg), id: id, slots: cfg.max_size, table: Some(table), total: n }
+      end
+      -- No table (an IO.Mut scope refused it): every checkout goes through
+      -- the actor and opens a connection, and every checkin closes one.
+      None -> { state with config: Some(cfg) }
+      end
     end
     end
   end
@@ -338,33 +611,54 @@ mod Pool do
   -- "exhausted" when every connection is checked out, so checkout can tell a
   -- full pool (worth waiting for) from a failure (not worth waiting for).
   fn handle_checkout(state : PoolState) do
-    match state.config do
-    None -> { conn: Err("pool not initialised"), new_state: state }
-    Some(cfg) -> do
-      match state.idle do
-      Cons(conn, rest) -> do
-        {
-          conn: Ok(conn),
-          new_state: { state with idle: rest, idle_count: state.idle_count - 1, checked_out: state.checked_out + 1 }
-        }
-      end
-      Nil -> do
-        if state.checked_out < cfg.max_size do
-          match Connection.connect(cfg.conn_config) do
-          Ok(new_conn) -> do
-            {
-              conn: Ok(Db.from_postgres(Connection.enable_statement_cache(new_conn))),
-              new_state: { state with checked_out: state.checked_out + 1 }
-            }
+    if state.closed do
+      { conn: Err("pool shut down"), new_state: state }
+    else
+      match state.config do
+      None -> { conn: Err("pool not initialised"), new_state: state }
+      Some(cfg) -> do
+        match state_take_idle(state) do
+        Some(conn) -> { conn: Ok(conn), new_state: state }
+        None ->
+          if state.total < cfg.max_size do
+            match open_conn(cfg.conn_config) do
+            Ok(conn) -> { conn: Ok(conn), new_state: { state with total: state.total + 1 } }
+            Err(e) -> { conn: Err("connect failed: " ++ e), new_state: state }
+            end
+          else
+            { conn: Err("exhausted"), new_state: state }
           end
-          Err(e) -> { conn: Err("connect failed: " ++ e), new_state: state }
-          end
-        else
-          { conn: Err("exhausted"), new_state: state }
         end
       end
       end
     end
+  end
+
+  -- ---- Caller-side fast path ----
+
+  -- The pool's table and slot count, read without a message to the actor
+  -- (`id` and `slots` are plain Int fields of its state). `None` before
+  -- PoolInit has run, or for a pool without a table: use the actor.
+  fn shared_table(pool) do
+    let id = actor_get_int(pool, 2)
+    let n = actor_get_int(pool, 4)
+    if id <= 0 || n <= 0 do
+      None
+    else
+      do
+        let found : Result(Option(Vault(PoolSlot)), CapError) = Vault.whereis(table_name(id))
+        match found do
+        Ok(Some(table)) -> Some((table, n))
+        _ -> None
+        end
+      end
+    end
+  end
+
+  fn fast_checkout(pool) do
+    match shared_table(pool) do
+    None -> None
+    Some((table, n)) -> take_idle(table, n)
     end
   end
 
@@ -391,26 +685,34 @@ mod Pool do
 
   --- Checks out a connection from the pool.
   ---
-  --- Connects a new connection if the idle list is empty and the pool has
-  --- capacity. When all `max_size` connections are checked out, the checkout
-  --- waits in a queue, first come first served, for up to
+  --- An idle connection is taken on the caller's own thread, without a
+  --- message to the pool actor. Otherwise the actor connects a new one if
+  --- the pool has capacity. When all `max_size` connections are checked out,
+  --- the checkout waits in a queue, first come first served, for up to
   --- `default_checkout_wait_ms()`: the next connection checked in (or a new
   --- one replacing a discarded one) goes straight to the oldest waiter.
   --- Returns `Ok(DbConn)`, or `Err(String)`: `"no connection available"`
-  --- when the wait ran out, or the reason a new connection couldn't be opened.
+  --- when the wait ran out, `"pool shut down"`, or the reason a new
+  --- connection couldn't be opened.
   ---
   --- A full pool used to fail the checkout at once, and callers that fell
   --- back to opening their own connection turned a burst of requests into a
   --- burst of new connections, until the server refused them.
   fn checkout(pool) do
-    call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
+    match fast_checkout(pool) do
+    Some(conn) -> Ok(conn)
+    None -> call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
+    end
   end
 
   --- Like `checkout`, but fails at once with `"no connection available"`
   --- when all `max_size` connections are checked out (the behaviour of
   --- `checkout` before 0.5.0).
   fn try_checkout(pool) do
-    call_pool(fn () -> actor_call(pool, TryCheckout(0), 5000))
+    match fast_checkout(pool) do
+    Some(conn) -> Ok(conn)
+    None -> call_pool(fn () -> actor_call(pool, TryCheckout(0), 5000))
+    end
   end
 
   -- Runs one request to the pool actor in a task, so the caller blocks until
@@ -430,9 +732,21 @@ mod Pool do
 
   --- Returns a connection to the pool.
   ---
-  --- Returns `Some(())` when the pool actor is alive, `None` if it has stopped.
+  --- The connection is parked as idle on the caller's own thread; the pool
+  --- actor hears of it only when checkouts are waiting for one.
+  --- Returns `Some(())` when the connection went back (`None` if it had to
+  --- go through the pool actor and the actor has stopped).
   fn checkin(pool, conn) do
-    send(pool, Checkin(conn))
+    match shared_table(pool) do
+    None -> send(pool, Checkin(conn))
+    Some((table, n)) ->
+      if put_idle(table, n, conn) do
+        -- Park first, read the flag second (see "Shared idle slots").
+        if Vault.has(table, "w") do send(pool, Poke) else Some(()) end
+      else
+        send(pool, Checkin(conn))
+      end
+    end
   end
 
   --- Closes a checked-out connection instead of returning it to the pool,
@@ -518,16 +832,23 @@ mod Pool do
 
   --- Returns a PoolStats snapshot of the pool's current state.
   ---
-  --- Uses actor_get_int on state fields 0 (checked_out) and 3 (idle_count).
-  --- `total_size` equals `idle_count + active_count`; `waiting_count` is always 0.
+  --- Reads the actor's `total` and `waiting` counters (state fields 6 and 8)
+  --- and counts the occupied idle slots, without a message to the actor. The
+  --- figures are read one after another, so under load they can be a moment
+  --- apart. `total_size` equals `idle_count + active_count`.
   fn stats(pool) do
-    let active = actor_get_int(pool, 0)
-    let idle = actor_get_int(pool, 3)
+    let total = actor_get_int(pool, 6)
+    let waiting = actor_get_int(pool, 8)
+    let idle =
+      match shared_table(pool) do
+      None -> 0
+      Some((table, n)) -> count_idle(table, n)
+      end
     {
       idle_count: idle,
-      active_count: active,
-      waiting_count: 0,
-      total_size: idle + active
+      active_count: total - idle,
+      waiting_count: waiting,
+      total_size: total
     }
   end
 
@@ -536,7 +857,9 @@ mod Pool do
     send(pool, PoolPing)
   end
 
-  --- Shuts down the pool actor and closes all idle connections.
+  --- Shuts down the pool actor and closes all idle connections. Later
+  --- checkouts fail with `"pool shut down"`, and connections checked in
+  --- afterwards are closed.
   fn shutdown(pool) do
     send(pool, Shutdown)
   end

@@ -33,7 +33,7 @@ end
 
 -- Construct a fake ConnState record to exercise the wrapper without a live DB.
 fn fake_conn() do
-  { sock: loopback_socket(), pid: 42, secret_key: 0, parameters: Map.empty(), stmts: None }
+  { sock: loopback_socket(), pid: 42, secret_key: 0, parameters: Map.empty(), stmts: None, rbuf: None }
 end
 
 test "from_postgres wraps a ConnState in PostgresConn" do

@@ -1,0 +1,303 @@
+-- test/test_recv_buffer.march
+-- The buffered backend-message reader (Decode.recv_msg_buffered / read_msg)
+-- and the per-connection carry-over of bytes read past a ReadyForQuery
+-- (Connection.begin_reader / park_reader), over a loopback socket pair.
+
+mod TestRecvBuffer do
+
+needs IO.Console
+needs IO.NetConnect
+needs IO.NetListen
+needs IO.Mut
+
+import Message
+import Decode
+import Connection
+
+-- ---- Wire builders ----
+
+fn be32(n) do
+  [int_and(int_shr(n, 24), 255), int_and(int_shr(n, 16), 255),
+   int_and(int_shr(n, 8), 255), int_and(n, 255)]
+end
+
+fn raw(xs) do
+  Bytes.to_string(Bytes.from_list(xs))
+end
+
+-- One backend message: type byte, Int32 length (payload + 4), payload.
+fn frame(type_byte, payload) do
+  raw(Cons(type_byte, be32(String.byte_size(payload) + 4))) ++ payload
+end
+
+fn bind_complete() do frame(50, "") end
+
+fn data_row(value) do
+  frame(68, raw([0, 1]) ++ raw(be32(String.byte_size(value))) ++ value)
+end
+
+fn command_complete(t) do frame(67, t ++ raw([0])) end
+
+fn ready() do frame(90, "I") end
+
+fn notice(msg) do
+  frame(78, "SNOTICE" ++ raw([0]) ++ "M" ++ msg ++ raw([0, 0]))
+end
+
+-- The reply to a cached query: BindComplete, DataRow, CommandComplete,
+-- ReadyForQuery.
+fn reply(value) do
+  bind_complete() ++ data_row(value) ++ command_complete("SELECT 1") ++ ready()
+end
+
+-- ---- Socket pair ----
+
+-- (client, server): a connected loopback pair.
+fn socket_pair() do
+  match Authority.must(Socket.listen(0)) do
+  Err(e) -> panic("listen: " ++ Socket.error_message(e))
+  Ok(l) ->
+    match Socket.local_port(l) do
+    Err(e) -> panic("local_port: " ++ Socket.error_message(e))
+    Ok(port) ->
+      match Authority.must(Socket.connect("127.0.0.1", port)) do
+      Err(e) -> panic("connect: " ++ Socket.error_message(e))
+      Ok(client) ->
+        match Socket.accept(l) do
+        Err(e) -> panic("accept: " ++ Socket.error_message(e))
+        Ok(server) -> do
+          let _ = Socket.close_listener(l)
+          (client, server)
+        end
+        end
+      end
+    end
+  end
+end
+
+fn put_wire(sock, data) do
+  match Socket.write(sock, data) do
+  Ok(_) -> ()
+  Err(e) -> panic("write: " ++ Socket.error_message(e))
+  end
+end
+
+-- Reads `n` messages with `rd`; returns them in order and the final reader.
+fn read_n(sock, rd, n, acc) do
+  if n == 0 do (List.reverse(acc), rd)
+  else
+    match read_msg(sock, rd) do
+    Err(e) -> panic("read_msg: " ++ e)
+    Ok((msg, rd1)) -> read_n(sock, rd1, n - 1, Cons(msg, acc))
+    end
+  end
+end
+
+-- A one-line description of a message, for comparing sequences.
+fn describe(msg) do
+  match msg do
+  BindComplete -> "bind"
+  DataRow(Cons(Some(b), Nil)) -> "row:" ++ int_to_string(Bytes.length(b))
+  CommandComplete(t) -> "cc:" ++ t
+  ReadyForQuery(Idle) -> "ready"
+  NoticeResponse(f) -> "notice:" ++ f.message
+  _ -> "other"
+  end
+end
+
+fn describe_all(msgs) do
+  String.join(List.map(msgs, describe), ",")
+end
+
+fn buffered(rd) do
+  Bytes.length(reader_leftover(rd))
+end
+
+-- ---- next_frame ----
+
+test "next_frame: an incomplete header needs 5 bytes" do
+  match next_frame(Bytes.from_string(raw([68, 0])), 0) do
+  NeedBytes(n) -> assert n == 5
+  _ -> assert false
+  end
+end
+
+test "next_frame: an incomplete payload needs the whole message" do
+  let msg = data_row("hello")
+  match next_frame(Bytes.from_string(String.slice(msg, 0, 8)), 0) do
+  NeedBytes(n) -> assert n == String.byte_size(msg)
+  _ -> assert false
+  end
+end
+
+test "next_frame: finds a message at an offset and where the next starts" do
+  let buf = Bytes.from_string(bind_complete() ++ data_row("abc") ++ ready())
+  match next_frame(buf, 5) do
+  Framed(t, payload, next) -> do
+    assert t == 68
+    assert Bytes.length(payload) == 2 + 4 + 3
+    assert next == 5 + String.byte_size(data_row("abc"))
+  end
+  _ -> assert false
+  end
+end
+
+test "next_frame: a length below 4 is a bad frame" do
+  match next_frame(Bytes.from_string(raw([90, 0, 0, 0, 3])), 0) do
+  BadFrame(_) -> assert true
+  _ -> assert false
+  end
+end
+
+-- ---- Buffered reads over a socket ----
+
+test "several messages in one read: one recv, the rest come from the buffer" do
+  let (client, server) = socket_pair()
+  put_wire(server, reply("42"))
+  let (first, rd1) = read_n(client, Buffered(empty_buf()), 1, Nil)
+  assert describe_all(first) == "bind"
+  -- The whole reply came in with the first read.
+  assert buffered(rd1) == String.byte_size(reply("42")) - 5
+  -- With the peer gone, the rest must come out of the buffer, not the socket.
+  let _ = Socket.close(server)
+  let (rest, rd2) = read_n(client, rd1, 3, Nil)
+  assert describe_all(rest) == "row:2,cc:SELECT 1,ready"
+  assert buffered(rd2) == 0
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "a header split across reads is joined with the next read" do
+  let (client, server) = socket_pair()
+  let msg = data_row("split-header")
+  -- The previous read ended 3 bytes into this message's header.
+  let rd = Buffered(buf_of(Bytes.from_string(String.slice(msg, 0, 3))))
+  put_wire(server, String.slice(msg, 3, String.byte_size(msg) - 3) ++ ready())
+  let (msgs, rd2) = read_n(client, rd, 2, Nil)
+  assert describe_all(msgs) == "row:12,ready"
+  assert buffered(rd2) == 0
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "a payload split across reads is joined with the next read" do
+  let (client, server) = socket_pair()
+  let msg = data_row("split-in-the-payload")
+  -- Two whole messages and the header plus 4 payload bytes of a third.
+  let pre = bind_complete() ++ notice("hi") ++ String.slice(msg, 0, 9)
+  let rd = Buffered(buf_of(Bytes.from_string(pre)))
+  put_wire(server, String.slice(msg, 9, String.byte_size(msg) - 9) ++ ready())
+  let (msgs, _) = read_n(client, rd, 4, Nil)
+  assert describe_all(msgs) == "bind,notice:hi,row:20,ready"
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "a DataRow larger than one read (recv_exact for the rest)" do
+  let (client, server) = socket_pair()
+  -- 150 000 bytes: the first read returns at most recv_chunk_size, and the
+  -- remaining ~86 000 exceed it, so they are read with one recv_exact.
+  let big = String.repeat("x", 150000)
+  put_wire(server, bind_complete() ++ data_row(big) ++ ready())
+  let (msgs, rd) = read_n(client, Buffered(empty_buf()), 3, Nil)
+  assert describe_all(msgs) == "bind,row:150000,ready"
+  assert buffered(rd) == 0
+  match msgs do
+  Cons(_, Cons(DataRow(Cons(Some(b), Nil)), _)) -> assert Bytes.to_string(b) == big
+  _ -> assert false
+  end
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "a DataRow over one read but under two (filled by further reads)" do
+  let (client, server) = socket_pair()
+  let big = String.repeat("y", 100000)
+  put_wire(server, data_row(big) ++ command_complete("SELECT 1") ++ ready())
+  let (msgs, _) = read_n(client, Buffered(empty_buf()), 3, Nil)
+  assert describe_all(msgs) == "row:100000,cc:SELECT 1,ready"
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "bytes after ReadyForQuery stay in the buffer" do
+  let (client, server) = socket_pair()
+  put_wire(server, reply("1") ++ notice("late"))
+  let (msgs, rd) = read_n(client, Buffered(empty_buf()), 4, Nil)
+  assert describe_all(msgs) == "bind,row:1,cc:SELECT 1,ready"
+  assert buffered(rd) == String.byte_size(notice("late"))
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "the peer closing mid-message is an error" do
+  let (client, server) = socket_pair()
+  put_wire(server, String.slice(data_row("truncated"), 0, 7))
+  let _ = Socket.close(server)
+  match read_msg(client, Buffered(empty_buf())) do
+  Ok(_) -> assert false
+  Err(_) -> assert true
+  end
+  let _ = Socket.close(client)
+  assert true
+end
+
+test "an unbuffered reader still reads one message at a time" do
+  let (client, server) = socket_pair()
+  put_wire(server, reply("7"))
+  let (msgs, rd) = read_n(client, Unbuffered, 4, Nil)
+  assert describe_all(msgs) == "bind,row:1,cc:SELECT 1,ready"
+  assert buffered(rd) == 0
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+-- ---- Carry-over between exchanges ----
+
+test "bytes read past an exchange's end are handed to the next exchange" do
+  let (client, server) = socket_pair()
+  let table : Vault(String) = Authority.must(Vault.new("depot.rbuf.test-carry"))
+  let conn = { sock: client, pid: 1, secret_key: 2, parameters: Map.empty(),
+               stmts: None, rbuf: Some(table) }
+  -- One read brings in the first reply, a late notice, and the start of the
+  -- second reply's DataRow.
+  let second = data_row("second")
+  put_wire(server, reply("first") ++ notice("late") ++ String.slice(second, 0, 6))
+  let (msgs, rd) = read_n(client, begin_reader(conn), 4, Nil)
+  assert describe_all(msgs) == "bind,row:5,cc:SELECT 1,ready"
+  park_reader(conn, rd)
+  assert Vault.size(table) == 1
+  -- The next exchange starts from the parked bytes, then reads the rest.
+  put_wire(server, String.slice(second, 6, String.byte_size(second) - 6) ++ ready())
+  let rd2 = begin_reader(conn)
+  assert Vault.size(table) == 0
+  let (msgs2, rd3) = read_n(client, rd2, 3, Nil)
+  assert describe_all(msgs2) == "notice:late,row:6,ready"
+  park_reader(conn, rd3)
+  assert Vault.size(table) == 0
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  Vault.close(table)
+  assert true
+end
+
+test "a connection without a read-buffer table reads unbuffered" do
+  let (client, server) = socket_pair()
+  let conn = { sock: client, pid: 1, secret_key: 2, parameters: Map.empty(),
+               stmts: None, rbuf: None }
+  match begin_reader(conn) do
+  Unbuffered -> assert true
+  _ -> assert false
+  end
+  let _ = Socket.close(server)
+  let _ = Socket.close(client)
+  assert true
+end
+
+end
