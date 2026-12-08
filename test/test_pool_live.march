@@ -126,4 +126,78 @@ mod TestPoolLive do
     assert true
   end
 
+  -- Gives `conn` back to `pool` after `ms`, from another task.
+  fn checkin_later(pool, conn, ms) do
+    Authority.must(Task.async(fn () ->
+      let _ = sleep_ms(ms)
+      Pool.checkin(pool, conn)
+    ))
+  end
+
+  test "checkout waits for a connection when the pool is exhausted" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let pid1 = backend_pid(held)
+      -- Before: a full pool failed the checkout at once.
+      let releaser = checkin_later(pool, held, 50)
+      match Pool.checkout(pool) do
+      Err(e) -> assert e == "waited checkout"
+      Ok(got) -> do
+        -- The same connection, handed on once it was checked in.
+        assert backend_pid(got) == pid1
+        let _ = Pool.checkin(pool, got)
+        assert true
+      end
+      end
+      let _ = task_await_unwrap(releaser)
+      assert settled(pool, 1, 0, 200)
+    end
+    end
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
+  test "checkout_timeout gives up when nothing comes back, and 0 fails at once" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      assert Pool.checkout_timeout(pool, 0) == Err("no connection available")
+      assert Pool.checkout_timeout(pool, 40) == Err("no connection available")
+      -- Nothing was counted as checked out by the failed tries.
+      assert settled(pool, 0, 1, 200)
+      let _ = Pool.checkin(pool, held)
+      assert settled(pool, 1, 0, 200)
+    end
+    end
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
+  test "a burst larger than max_size is served without opening extra connections" do
+    let pool = live_pool(2, 2)
+    assert settled(pool, 2, 0, 200)
+    let tasks =
+      List.map(List.range(0, 16), fn _ ->
+        Authority.must(Task.async(fn () ->
+          Pool.with_conn_result(pool, fn db -> Ok(backend_pid(db)))
+        ))
+      )
+    let pids = List.map(tasks, fn t -> Result.unwrap_or(task_await_unwrap(t), 0))
+    assert List.all(pids, fn p -> p > 0)
+    -- Every request ran on one of the pool's two connections.
+    let distinct =
+      List.fold_left(pids, [], fn (acc, p) ->
+        if List.member(acc, p) do acc else Cons(p, acc) end
+      )
+    assert List.length(distinct) <= 2
+    assert settled(pool, 2, 0, 200)
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
 end

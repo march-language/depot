@@ -152,6 +152,8 @@ mod Pool do
 
     -- actor_call reads only the tag from the message; reply_to is injected by
     -- the runtime as field[0], so the handler receives it here as a parameter.
+    -- Replies Ok(conn), Err("exhausted") when all max_size connections are
+    -- checked out (checkout retries those), or Err(reason) otherwise.
     on Checkout(reply_to) do
       let result = handle_checkout(state)
       -- Bind the new state to a local before returning it. A handler whose final
@@ -205,15 +207,17 @@ mod Pool do
     end
   end
 
-  -- Returns {conn: Option(DbConn), new_state: PoolState}.
+  -- Returns {conn: Result(DbConn, String), new_state: PoolState}. The error is
+  -- "exhausted" when every connection is checked out, so checkout can tell a
+  -- full pool (worth waiting for) from a failure (not worth waiting for).
   fn handle_checkout(state : PoolState) do
     match state.config do
-    None -> { conn: None, new_state: state }
+    None -> { conn: Err("pool not initialised"), new_state: state }
     Some(cfg) -> do
       match state.idle do
       Cons(conn, rest) -> do
         {
-          conn: Some(conn),
+          conn: Ok(conn),
           new_state: { state with idle: rest, idle_count: state.idle_count - 1, checked_out: state.checked_out + 1 }
         }
       end
@@ -222,14 +226,14 @@ mod Pool do
           match Connection.connect(cfg.conn_config) do
           Ok(new_conn) -> do
             {
-              conn: Some(Db.from_postgres(new_conn)),
+              conn: Ok(Db.from_postgres(new_conn)),
               new_state: { state with checked_out: state.checked_out + 1 }
             }
           end
-          Err(_) -> { conn: None, new_state: state }
+          Err(e) -> { conn: Err("connect failed: " ++ e), new_state: state }
           end
         else
-          { conn: None, new_state: state }
+          { conn: Err("exhausted"), new_state: state }
         end
       end
       end
@@ -249,26 +253,68 @@ mod Pool do
     pool
   end
 
+  --- How long `checkout` waits for a connection when all `max_size` are
+  --- checked out, in milliseconds.
+  ---
+  --- march> default_checkout_wait_ms()
+  --- 2000
+  fn default_checkout_wait_ms() do
+    2000
+  end
+
   --- Checks out a connection from the pool.
   ---
-  --- Connects a new connection if the idle list is empty and the pool has capacity.
-  --- Returns `Ok(DbConn)` or `Err(String)` if no connection is available.
-  ---
-  --- Uses actor_call (synchronous) via Task.async so the caller blocks until
-  --- the pool actor processes the request.  `Checkout(0)` passes typechecking
-  --- (Checkout is 1-arg from the handler definition); the runtime reads only
-  --- the tag and discards all fields, injecting reply_to itself as field[0].
+  --- Connects a new connection if the idle list is empty and the pool has
+  --- capacity. When all `max_size` connections are checked out, waits up to
+  --- `default_checkout_wait_ms()` for one to come back (see
+  --- `checkout_timeout`). Returns `Ok(DbConn)`, or `Err(String)` if none
+  --- became available or a new connection could not be opened.
   fn checkout(pool) do
+    checkout_timeout(pool, default_checkout_wait_ms())
+  end
+
+  --- Like `checkout`, waiting up to `wait_ms` when the pool is exhausted.
+  ---
+  --- A full pool used to fail the checkout at once, and callers that fell
+  --- back to opening their own connection turned a burst of requests into a
+  --- burst of new connections, until the server refused them. Now the
+  --- checkout retries, sleeping 1 ms and doubling up to 16 ms between tries,
+  --- until a connection is checked in or discarded, or `wait_ms` runs out
+  --- (then `Err("no connection available")`). A connect failure is returned
+  --- at once. `wait_ms` 0 keeps the old fail-fast behaviour.
+  fn checkout_timeout(pool, wait_ms) do
+    checkout_wait(pool, wait_ms, 1)
+  end
+
+  fn checkout_wait(pool, left_ms, backoff_ms) do
+    match checkout_once(pool) do
+    Err("exhausted") -> do
+      if left_ms <= 0 do
+        Err("no connection available")
+      else
+        do
+          let nap = if backoff_ms < left_ms do backoff_ms else left_ms end
+          let _ = sleep_ms(nap)
+          let next = if backoff_ms >= 16 do 16 else backoff_ms * 2 end
+          checkout_wait(pool, left_ms - nap, next)
+        end
+      end
+    end
+    other -> other
+    end
+  end
+
+  -- One request to the pool actor. Uses actor_call (synchronous) via
+  -- Task.async so the caller blocks until the pool actor processes the
+  -- request. `Checkout(0)` passes typechecking (Checkout is 1-arg from the
+  -- handler definition); the runtime reads only the tag and discards all
+  -- fields, injecting reply_to itself as field[0].
+  fn checkout_once(pool) do
     let t =
       Authority.must(Task.async(fn () ->
         match actor_call(pool, Checkout(0), 5000) do
         Err(e) -> Err("pool actor: " ++ e)
-        Ok(maybe_conn) -> do
-          match maybe_conn do
-          None -> Err("no connection available")
-          Some(conn) -> Ok(conn)
-          end
-        end
+        Ok(reply) -> reply
         end
       ))
     task_await_unwrap(t)
