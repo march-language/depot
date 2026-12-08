@@ -160,17 +160,55 @@ mod TestPoolLive do
     assert true
   end
 
-  test "checkout_timeout gives up when nothing comes back, and 0 fails at once" do
+  test "try_checkout fails at once and a waiting checkout gives up after the wait" do
     let pool = live_pool(1, 1)
     assert settled(pool, 1, 0, 200)
     match Pool.checkout(pool) do
     Err(e) -> assert e == "first checkout"
     Ok(held) -> do
-      assert Pool.checkout_timeout(pool, 0) == Err("no connection available")
-      assert Pool.checkout_timeout(pool, 40) == Err("no connection available")
-      -- Nothing was counted as checked out by the failed tries.
+      assert Pool.try_checkout(pool) == Err("no connection available")
+      -- Nothing comes back, so the queued checkout times out (2 s).
+      assert Pool.checkout(pool) == Err("no connection available")
+      -- Neither failed try was counted as checked out, and the expired
+      -- waiter isn't handed the connection checked in afterwards.
       assert settled(pool, 0, 1, 200)
       let _ = Pool.checkin(pool, held)
+      assert settled(pool, 1, 0, 200)
+      let again = Pool.with_conn(pool, fn db -> select_one(db))
+      assert again == Ok(true)
+    end
+    end
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
+  -- Discards `conn` (closing it) after `ms`, from another task.
+  fn discard_later(pool, conn, ms) do
+    Authority.must(Task.async(fn () ->
+      let _ = sleep_ms(ms)
+      Pool.discard(pool, conn)
+    ))
+  end
+
+  test "a waiting checkout gets a new connection when one is discarded" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let pid1 = backend_pid(held)
+      let killer = discard_later(pool, held, 50)
+      match Pool.checkout(pool) do
+      Err(e) -> assert e == "waited checkout"
+      Ok(got) -> do
+        let pid2 = backend_pid(got)
+        assert pid2 > 0
+        assert pid2 != pid1
+        let _ = Pool.checkin(pool, got)
+        assert true
+      end
+      end
+      let _ = task_await_unwrap(killer)
       assert settled(pool, 1, 0, 200)
     end
     end
