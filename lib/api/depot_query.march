@@ -45,6 +45,7 @@ import Db
 
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 
 -- ---------------------------------------------------------------------------
 -- Types

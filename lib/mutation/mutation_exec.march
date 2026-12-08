@@ -21,6 +21,7 @@ import Db
 
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 
 --- Execute an `Insert` ADT against a live connection.
 ---

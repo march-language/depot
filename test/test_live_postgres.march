@@ -15,6 +15,7 @@ mod TestLivePostgres do
 
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 
 import Connection
 

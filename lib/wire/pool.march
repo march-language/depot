@@ -9,6 +9,7 @@ mod Pool do
 
   needs IO.NetConnect
   needs IO.Random
+  needs IO.Mut
   needs IO.Spawn
 
   -- ---- Pool types ----
@@ -71,7 +72,7 @@ mod Pool do
       acc
     else
       match Connection.connect(conn_cfg) do
-      Ok(conn) -> warm_up(conn_cfg, target, Cons(Db.from_postgres(conn), acc), count + 1)
+      Ok(conn) -> warm_up(conn_cfg, target, Cons(Db.from_postgres(Connection.enable_statement_cache(conn)), acc), count + 1)
       Err(_) -> warm_up(conn_cfg, target, acc, count + 1)
       end
     end
@@ -293,7 +294,7 @@ mod Pool do
         match Connection.connect(cfg.conn_config) do
         Ok(new_conn) -> do
           -- The new connection takes the discarded one's place.
-          let _ = answer(w, Ok(Db.from_postgres(new_conn)))
+          let _ = answer(w, Ok(Db.from_postgres(Connection.enable_statement_cache(new_conn))))
           { state with waiters: rest }
         end
         Err(e) -> do
@@ -352,7 +353,7 @@ mod Pool do
           match Connection.connect(cfg.conn_config) do
           Ok(new_conn) -> do
             {
-              conn: Ok(Db.from_postgres(new_conn)),
+              conn: Ok(Db.from_postgres(Connection.enable_statement_cache(new_conn))),
               new_state: { state with checked_out: state.checked_out + 1 }
             }
           end

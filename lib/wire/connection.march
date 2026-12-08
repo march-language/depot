@@ -9,6 +9,7 @@ import Decode
 
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 
 -- ---- Configuration ----
 
@@ -56,12 +57,21 @@ end
 
 -- ---- Connection state ----
 
+--- A server-side prepared statement this connection has parsed: the name it
+--- was parsed under and the result column names its portal describes.
+type StmtEntry = { name : String, columns : List(String) }
+
 --- State of an established PostgreSQL connection.
+---
+--- `stmts` is the connection's prepared-statement cache, keyed by SQL text
+--- (`None` until `enable_statement_cache`; then `exec_prepared` parses each
+--- distinct SQL once per connection and re-runs it with Bind + Execute).
 type ConnState = {
   sock       : Socket,
   pid        : Int,
   secret_key : Int,
-  parameters : Map(String, String)
+  parameters : Map(String, String),
+  stmts      : Option(Vault(StmtEntry))
 }
 
 -- ---- Helpers ----
@@ -317,7 +327,7 @@ pfn drain_startup(sock, params, pid, secret) do
   Ok(NoticeResponse(_)) ->
     drain_startup(sock, params, pid, secret)
   Ok(ReadyForQuery(_)) ->
-    Ok({ sock: sock, pid: pid, secret_key: secret, parameters: params })
+    Ok({ sock: sock, pid: pid, secret_key: secret, parameters: params, stmts: None })
   Ok(ErrorResponse(fields)) ->
     Err("startup error: " ++ fields.message)
   Ok(_) ->
@@ -373,11 +383,42 @@ fn connect(cfg) do
   end
 end
 
+--- Turns on the prepared-statement cache for `conn` and returns the updated
+--- connection (unchanged if the cache's table cannot be opened, e.g. when
+--- the app's IO.Mut scope does not cover `depot.stmts.*`).
+---
+--- With the cache on, `exec_prepared` parses each distinct SQL text once per
+--- connection under a stable name and afterwards sends only Bind + Execute +
+--- Sync, so Postgres skips parsing and planning the statement again (the
+--- generic plan is reused once it has been chosen). `Pool` turns it on for
+--- every connection it opens; `close` closes the table.
+---
+--- Not for a transaction-mode PgBouncer (before 1.21, or with
+--- `max_prepared_statements = 0`): the next query may land on a backend that
+--- never saw the Parse. A missing statement (26000) is re-prepared and retried
+--- automatically outside a transaction, but inside one the error aborts it.
+fn enable_statement_cache(conn : ConnState) : ConnState do
+  let name = "depot.stmts." ++ int_to_string(conn.pid) ++ "." ++ int_to_string(conn.secret_key)
+  let opened : Result(Vault(StmtEntry), CapError) = Vault.new(name)
+  match opened do
+  Err(_) -> conn
+  Ok(table) -> do
+    -- A table of this name can only be left over from a backend with the
+    -- same pid and key that was never closed; its entries are not ours.
+    let _ = Vault.clear(table)
+    { conn with stmts: Some(table) }
+  end
+  end
+end
+
 --- Sends a Terminate message and closes the TCP connection.
 fn close(conn) do
   let _ = send_msg(conn.sock, Terminate)
   let _ = Socket.close(conn.sock)
-  ()
+  match conn.stmts do
+  Some(table) -> Vault.close(table)
+  None -> ()
+  end
 end
 
 -- ---- Simple query ----
@@ -472,9 +513,21 @@ pfn ep_send_all(sock, msgs) do
   end
 end
 
+-- Why an extended-query batch failed: an I/O error (the connection is
+-- suspect, never retried) or an ErrorResponse, with its SQLSTATE and the
+-- transaction status of the ReadyForQuery that closed the batch.
+type EpError = EpIo(String) | EpServer(String, String, TransactionStatus)
+
+pfn ep_error_message(e) do
+  match e do
+  EpIo(msg) -> msg
+  EpServer(_, msg, _) -> msg
+  end
+end
+
 pfn ep_recv(sock, columns, rows, tag) do
   match recv_msg(sock) do
-  Err(e) -> Err(e)
+  Err(e) -> Err(EpIo(e))
   Ok(msg) ->
     match msg do
     RowDescription(fields) ->
@@ -486,26 +539,44 @@ pfn ep_recv(sock, columns, rows, tag) do
     EmptyQueryResponse ->
       ep_recv(sock, columns, rows, "")
     ErrorResponse(fields) ->
-      sq_drain_error(sock, fields.message)
-    NoticeResponse(_) ->
-      ep_recv(sock, columns, rows, tag)
-    ParseComplete ->
-      ep_recv(sock, columns, rows, tag)
-    BindComplete ->
-      ep_recv(sock, columns, rows, tag)
+      ep_drain_error(sock, fields.code, fields.message)
     ReadyForQuery(_) ->
       Ok({ columns: columns, rows: List.reverse(rows), tag: tag })
     _ ->
+      -- ParseComplete, BindComplete, CloseComplete, NoData, NoticeResponse.
       ep_recv(sock, columns, rows, tag)
     end
   end
 end
 
---- Executes a parameterized SQL query using the Extended Query Protocol.
----
---- Sends Parse + Bind + Execute + Sync and collects all result rows.
---- Returns `Ok({ columns, rows, tag })` on success, `Err(String)` on failure.
-fn exec_prepared(conn, sql, params) do
+pfn ep_drain_error(sock, code, error_msg) do
+  match recv_msg(sock) do
+  Err(e)                    -> Err(EpIo(e))
+  Ok(ReadyForQuery(status)) -> Err(EpServer(code, error_msg, status))
+  Ok(_)                     -> ep_drain_error(sock, code, error_msg)
+  end
+end
+
+pfn ep_run(sock, msgs, columns) do
+  match ep_send_all(sock, msgs) do
+  Err(e) -> Err(EpIo("exec_prepared send: " ++ e))
+  Ok(_)  -> ep_recv(sock, columns, Nil, "")
+  end
+end
+
+-- The most statements one connection keeps prepared. Past it, new SQL runs
+-- through the unnamed statement: an app that builds SQL text dynamically
+-- (literals in the text) must not grow the server's memory without bound.
+let stmt_cache_cap = 256
+
+-- The server-side name for `sql`: 128 bits of its SHA-256, inside Postgres's
+-- 63-byte identifier limit. Only computed on a cache miss.
+pfn stmt_name(sql) do
+  "depot_" ++ String.slice(sha256(Bytes.from_string(sql)), 0, 32)
+end
+
+-- Parse into the unnamed statement every time (the cache is off or full).
+pfn exec_unnamed(conn, sql, params) do
   -- Describe the portal after Bind so the server returns a RowDescription
   -- (column names). Without it the extended-query flow yields only DataRows,
   -- leaving result.columns empty (breaks column-name lookups, e.g. preload).
@@ -516,9 +587,79 @@ fn exec_prepared(conn, sql, params) do
     Execute("", 0),
     Sync
   ]
-  match ep_send_all(conn.sock, msgs) do
-  Err(e) -> Err("exec_prepared send: " ++ e)
-  Ok(_)  -> ep_recv(conn.sock, Nil, Nil, "")
+  match ep_run(conn.sock, msgs, Nil) do
+  Ok(r)  -> Ok(r)
+  Err(e) -> Err(ep_error_message(e))
+  end
+end
+
+-- First run of `sql` on this connection: parse it under its stable name and
+-- cache the name with the column names the portal describes. The Close
+-- clears a statement of that name left on the server (one whose run failed
+-- after the Parse, or one evicted on 0A000); closing a missing statement is
+-- not an error. All six messages go in one write.
+pfn exec_miss(conn, table, sql, params) do
+  if Vault.size(table) >= stmt_cache_cap do
+    exec_unnamed(conn, sql, params)
+  else
+    let name = stmt_name(sql)
+    let msgs = [
+      Message.Close(CloseStatement(name)),
+      Parse(name, sql, Nil),
+      Bind("", name, params),
+      Describe(DescribePortal("")),
+      Execute("", 0),
+      Sync
+    ]
+    match ep_run(conn.sock, msgs, Nil) do
+    Ok(r) -> do
+      let _ = Vault.set(table, sql, { name: name, columns: r.columns })
+      Ok(r)
+    end
+    Err(e) -> Err(ep_error_message(e))
+    end
+  end
+end
+
+-- A cached statement: Bind + Execute + Sync, with the cached column names.
+-- If the server no longer has the statement (26000: DISCARD ALL, DEALLOCATE,
+-- a pooler that switched backends) or its result type changed (0A000: the
+-- table was altered under a `SELECT *`), drop the entry and, outside a
+-- transaction, prepare it again. Inside one the failed statement has already
+-- aborted the transaction, so the error is returned.
+pfn exec_hit(conn, table, sql, params, entry) do
+  let msgs = [Bind("", entry.name, params), Execute("", 0), Sync]
+  match ep_run(conn.sock, msgs, entry.columns) do
+  Ok(r) -> Ok(r)
+  Err(EpServer(code, msg, status)) ->
+    if code == "26000" || code == "0A000" do
+      let _ = Vault.drop(table, sql)
+      match status do
+      Idle -> exec_miss(conn, table, sql, params)
+      _    -> Err(msg)
+      end
+    else
+      Err(msg)
+    end
+  Err(e) -> Err(ep_error_message(e))
+  end
+end
+
+--- Executes a parameterized SQL query using the Extended Query Protocol.
+---
+--- With the statement cache on (`enable_statement_cache`), the first run of
+--- each SQL text on the connection sends Close + Parse + Bind + Describe +
+--- Execute + Sync and later runs send only Bind + Execute + Sync. With it off,
+--- every run parses into the unnamed statement.
+--- Returns `Ok({ columns, rows, tag })` on success, `Err(String)` on failure.
+fn exec_prepared(conn, sql, params) do
+  match conn.stmts do
+  None -> exec_unnamed(conn, sql, params)
+  Some(table) ->
+    match Vault.get(table, sql) do
+    Some(entry) -> exec_hit(conn, table, sql, params, entry)
+    None        -> exec_miss(conn, table, sql, params)
+    end
   end
 end
 

@@ -19,6 +19,7 @@ import Message
 
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 
 --- Result type shared by all connection dispatch functions.
 --- Matches the anonymous record returned by Connection.simple_query /
