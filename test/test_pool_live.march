@@ -127,6 +127,17 @@ mod TestPoolLive do
     assert true
   end
 
+  -- A checkout's error, or "" for a connection (closed: a DbConn has no `==`).
+  fn checkout_error(r) do
+    match r do
+    Err(e) -> e
+    Ok(conn) -> do
+      let _ = Db.close(conn)
+      ""
+    end
+    end
+  end
+
   -- Gives `conn` back to `pool` after `ms`, from another task.
   fn checkin_later(pool, conn, ms) do
     Authority.must(Task.async(fn () ->
@@ -167,9 +178,9 @@ mod TestPoolLive do
     match Pool.checkout(pool) do
     Err(e) -> assert e == "first checkout"
     Ok(held) -> do
-      assert Pool.try_checkout(pool) == Err("no connection available")
+      assert checkout_error(Pool.try_checkout(pool)) == "no connection available"
       -- Nothing comes back, so the queued checkout times out (2 s).
-      assert Pool.checkout(pool) == Err("no connection available")
+      assert checkout_error(Pool.checkout(pool)) == "no connection available"
       -- Neither failed try was counted as checked out, and the expired
       -- waiter isn't handed the connection checked in afterwards.
       assert settled(pool, 0, 1, 200)
@@ -237,6 +248,56 @@ mod TestPoolLive do
     assert settled(pool, 2, 0, 200)
     let _ = Pool.shutdown(pool)
     assert true
+  end
+
+
+  -- Pings the pool and leaves it alone for a moment, until a query on its
+  -- connection works. A query racing the ping can hold the dead connection
+  -- while the ping runs (the ping then finds nothing idle), so ping again.
+  fn live_pid_after_ping(pool, tries) do
+    let _ = Pool.ping(pool)
+    let _ = sleep_ms(100)
+    let pid = Result.unwrap_or(Pool.with_conn(pool, fn db -> backend_pid(db)), 0)
+    if pid > 0 || tries == 0 do pid else live_pid_after_ping(pool, tries - 1) end
+  end
+
+  test "ping replaces an idle connection that died" do
+    let pool = live_pool(1, 2)
+    assert settled(pool, 1, 0, 200)
+    let pid1 = Result.unwrap_or(Pool.with_conn(pool, fn db -> backend_pid(db)), 0)
+    assert pid1 > 0
+    -- Kill the idle connection's backend from a connection of our own.
+    match Connection.connect(default_config("postgres", "depot_test")) do
+    Err(e) -> assert e == "side connection"
+    Ok(side) -> do
+      let _ = Connection.simple_query(side, "SELECT pg_terminate_backend(" ++ int_to_string(pid1) ++ ")")
+      let _ = Connection.close(side)
+      assert true
+    end
+    end
+    -- The ping is asynchronous: until it has run, the dead connection is
+    -- still idle and a query on it fails (backend_pid gives 0).
+    let pid2 = live_pid_after_ping(pool, 20)
+    assert pid2 > 0
+    assert pid2 != pid1
+    assert settled(pool, 1, 0, 200)
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
+  test "after shutdown checkouts fail and checked-in connections are closed" do
+    let pool = live_pool(1, 2)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let _ = Pool.shutdown(pool)
+      assert checkout_error(Pool.checkout(pool)) == "pool shut down"
+      let _ = Pool.checkin(pool, held)
+      -- The connection checked in late is closed, not kept idle.
+      assert settled(pool, 0, 0, 200)
+    end
+    end
   end
 
 end
