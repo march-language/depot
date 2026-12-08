@@ -101,7 +101,12 @@ fn encode(msg : FrontendMessage) : Bytes do
     frame(68, Bytes.concat(Bytes.from_list([83]), cstring(name)))
   Describe(DescribePortal(name)) ->
     frame(68, Bytes.concat(Bytes.from_list([80]), cstring(name)))
-  _ -> Bytes.empty()
+  Close(CloseStatement(name)) ->
+    -- Frontend 'C' message: 'S' + statement name. Closing a statement that
+    -- does not exist is not an error (the server still sends CloseComplete).
+    frame(67, Bytes.concat(Bytes.from_list([83]), cstring(name)))
+  Close(ClosePortal(name)) ->
+    frame(67, Bytes.concat(Bytes.from_list([80]), cstring(name)))
   end
 end
 

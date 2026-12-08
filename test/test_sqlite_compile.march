@@ -49,7 +49,7 @@ test "replace_placeholders: multi-digit $10 becomes ?" do
 end
 
 test "Db.dialect: postgres conn returns postgres" do
-  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty() }
+  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty(), stmts: None }
   let conn = Db.from_postgres(raw)
   assert Db.dialect(conn) == "postgres"
 end

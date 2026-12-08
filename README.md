@@ -142,6 +142,24 @@ end
 connection `Pool`. Wrap multi-statement work in `Depot.Transaction.run` for
 automatic `BEGIN`/`COMMIT` with savepoint nesting.
 
+### Prepared-statement cache
+
+Connections opened by `Pool` keep a per-connection prepared-statement cache:
+the first run of each SQL text parses it under a stable name, and later runs
+send only Bind + Execute, so Postgres skips parsing and planning. Turn it on for
+a connection you opened yourself with `enable_statement_cache(conn)`. A statement
+the server has dropped (`DISCARD ALL`, `DEALLOCATE`) or whose result type changed
+(an `ALTER TABLE` under `SELECT *`) is re-prepared automatically outside a
+transaction. The cache holds up to 256 statements per connection.
+
+The cache lives in a Vault table, so modules that import depot's database
+modules (`Connection`, `Db`, `Pool`, `Depot.Query`, …) declare `needs IO.Mut`
+alongside `IO.NetConnect` and `IO.Random`.
+
+Not for a transaction-mode PgBouncer before 1.21 (or with
+`max_prepared_statements = 0`): a later query can land on a backend that never
+saw the Parse.
+
 ## Core modules
 
 | Module              | Responsibility                                              |

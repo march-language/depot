@@ -113,7 +113,7 @@ end
 test "DbConn is the checkout type (structural)" do
   -- Pool now vends DbConn. Verify from_postgres produces a value that
   -- roundtrips through the DbConn tag — no live connection needed.
-  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty() }
+  let raw = { sock: loopback_socket(), pid: 7, secret_key: 0, parameters: Map.empty(), stmts: None }
   let conn = Db.from_postgres(raw)
   match conn do
   PostgresConn(c) -> assert c.pid == 7

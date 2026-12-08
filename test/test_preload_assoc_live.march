@@ -17,6 +17,7 @@ needs Ffi
 needs IO.Foreign
 needs IO.NetConnect
 needs IO.Random
+needs IO.Mut
 needs IO.Spawn
 needs IO.Console
 

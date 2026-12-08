@@ -17,6 +17,7 @@ mod TestWireParamRepro do
 
   needs IO.NetConnect
   needs IO.Random
+  needs IO.Mut
   needs IO.Console
 
   import Connection

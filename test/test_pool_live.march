@@ -10,6 +10,7 @@ mod TestPoolLive do
   needs IO.NetConnect
   needs IO.NetListen
   needs IO.Random
+  needs IO.Mut
   needs IO.Spawn
 
   import Connection
