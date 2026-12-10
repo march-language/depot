@@ -257,4 +257,39 @@ test "connect reads through a buffer (its rbuf table opens)" do
   end
 end
 
+test "cached reads keep NULLs, empty strings, column order and the command tag" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let sql = "SELECT $1::text AS a, NULL::text AS b, ''::text AS c, $2::int AS d FROM generate_series(1, 2)"
+    let miss = exec_prepared(conn, sql, [ParamText("x"), ParamText("7")])
+    let hit = exec_prepared(conn, sql, [ParamNull, ParamText("8")])
+    let _ = Connection.close(conn)
+    let _ = match miss do
+      Ok(r) -> do
+        let _ = assert String.join(r.columns, ",") == "a,b,c,d"
+        let _ = assert r.tag == "SELECT 2"
+        assert r.rows == [[Some("x"), None, Some(""), Some("7")], [Some("x"), None, Some(""), Some("7")]]
+      end
+      Err(e) -> do
+        let _ = println("miss: " ++ e)
+        assert false
+      end
+    end
+    match hit do
+    Ok(r) -> do
+      let _ = assert String.join(r.columns, ",") == "a,b,c,d"
+      let _ = assert r.tag == "SELECT 2"
+      assert r.rows == [[None, None, Some(""), Some("8")], [None, None, Some(""), Some("8")]]
+    end
+    Err(e) -> do
+      let _ = println("hit: " ++ e)
+      assert false
+    end
+    end
+  end
+end
+
 end -- mod TestStmtCacheLive
