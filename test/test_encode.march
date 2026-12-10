@@ -4,6 +4,7 @@
 mod TestEncode do
 
 import Encode
+import Message
 
 test "i32_be zero" do
   let b = i32_be(0)
@@ -147,6 +148,46 @@ test "encode_bind with ParamNull" do
   let b = encode_bind("", "", [ParamNull])
   assert Bytes.get(b, 0) == 66
   assert Bytes.length(b) > 5
+end
+
+-- ---- String encoder (encode_str / hit_wire) ----
+
+fn bytes_of(s) do
+  Bytes.to_list(Bytes.from_string(s))
+end
+
+test "i32_be at the table and two-byte boundaries" do
+  let _ = assert Bytes.to_list(i32_be(255)) == [0, 0, 0, 255]
+  let _ = assert Bytes.to_list(i32_be(65535)) == [0, 0, 255, 255]
+  let _ = assert Bytes.to_list(i32_be(65536)) == [0, 1, 0, 0]
+  let _ = assert Bytes.to_list(i32_be(16777216)) == [1, 0, 0, 0]
+  assert Bytes.to_list(i32_be(2147483647)) == [127, 255, 255, 255]
+end
+
+test "i16_be above one byte" do
+  let _ = assert Bytes.to_list(i16_be(255)) == [0, 255]
+  assert Bytes.to_list(i16_be(4660)) == [18, 52]
+end
+
+test "the constant messages have their framed bytes" do
+  let _ = assert bytes_of(encode_str(Execute("", 0))) == [69, 0, 0, 0, 9, 0, 0, 0, 0, 0]
+  let _ = assert bytes_of(encode_str(Execute("", 7))) == [69, 0, 0, 0, 9, 0, 0, 0, 0, 7]
+  let _ = assert bytes_of(encode_str(Sync)) == [83, 0, 0, 0, 4]
+  let _ = assert bytes_of(encode_str(Describe(DescribePortal("")))) == [68, 0, 0, 0, 6, 80, 0]
+  assert bytes_of(encode_str(Describe(DescribePortal("p")))) == [68, 0, 0, 0, 7, 80, 112, 0]
+end
+
+test "Bind encodes NULL, text and binary parameters" do
+  let b = bytes_of(encode_str(Bind("", "s", [ParamNull, ParamText("hi"), ParamBinary(Bytes.from_list([0, 255]))])))
+  assert b == [66, 0, 0, 0, 33, 0, 115, 0, 0, 1, 0, 0, 0, 3,
+               255, 255, 255, 255, 0, 0, 0, 2, 104, 105, 0, 0, 0, 2, 0, 255,
+               0, 1, 0, 0]
+end
+
+test "hit_wire is Bind + Execute + Sync" do
+  let params = [ParamText("17"), ParamNull]
+  let expected = Bytes.to_string(encode(Bind("", "depot_x", params))) ++ Bytes.to_string(encode(Execute("", 0))) ++ Bytes.to_string(encode(Sync))
+  assert hit_wire("depot_x", params) == expected
 end
 
 end -- mod TestEncode

@@ -104,7 +104,7 @@ fn md5_password(password, user, salt) do
 end
 
 pfn send_msg(sock, msg) do
-  match Socket.write(sock, Bytes.to_string(encode(msg))) do
+  match Socket.write(sock, encode_str(msg)) do
   Ok(_)  -> Ok(())
   Err(e) -> Err(Socket.error_message(e))
   end
@@ -514,14 +514,11 @@ pfn sq_map_field_names(fields, acc) do
 end
 
 fn sq_row_to_strings(cells) do
-  fn go(rem, acc) do
-    match rem do
-    Nil -> List.reverse(acc)
-    Cons(None, rest)    -> go(rest, Cons(None, acc))
-    Cons(Some(b), rest) -> go(rest, Cons(Some(Bytes.to_string(b)), acc))
-    end
+  match cells do
+  Nil -> Nil
+  Cons(None, rest)    -> Cons(None, sq_row_to_strings(rest))
+  Cons(Some(b), rest) -> Cons(Some(Bytes.to_string(b)), sq_row_to_strings(rest))
   end
-  go(cells, Nil)
 end
 
 pfn sq_recv(conn, rd, columns, rows, tag) do
@@ -578,20 +575,16 @@ end
 --- Encodes `msgs` back to back into one buffer: the bytes a pipelined batch
 --- puts on the wire, in order.
 fn encode_batch(msgs) do
-  String.join(List.map(msgs, fn m -> Bytes.to_string(encode(m))), "")
+  match msgs do
+  Nil -> ""
+  Cons(m, rest) -> encode_batch_go(rest, encode_str(m))
+  end
 end
 
--- Sends a pipelined batch (Parse/Bind/Describe/Execute/Sync) in ONE write.
--- One write per message cost ~40 ms per query on Linux: with Nagle on, every
--- write after the first waited for the server's ACK of the first, and the
--- server delays that ACK (it is still waiting for the rest of the request, so
--- it has nothing to send it with). Measured against Postgres 18: 42.7 ms per
--- query as five writes, 0.33 ms as one. macOS loopback ACKs at once and never
--- showed it.
-pfn ep_send_all(sock, msgs) do
-  match Socket.write(sock, encode_batch(msgs)) do
-  Ok(_)  -> Ok(())
-  Err(e) -> Err(Socket.error_message(e))
+pfn encode_batch_go(msgs, acc) do
+  match msgs do
+  Nil -> acc
+  Cons(m, rest) -> encode_batch_go(rest, string_concat(acc, encode_str(m)))
   end
 end
 
@@ -613,25 +606,93 @@ end
 -- ReadyForQuery, ready for the next exchange of a batch. `Err` is an I/O
 -- error: the connection is suspect and nothing after it can be read.
 pfn ep_read(sock, rd, columns, rows, tag) do
-  match read_msg(sock, rd) do
+  match rd do
+  Buffered(rb) -> ep_read_buf(sock, rb.data, rb.pos, columns, rows, tag)
+  Unbuffered -> ep_read_unbuf(sock, columns, rows, tag)
+  end
+end
+
+-- `ep_read` for a buffered reader: decodes the reply straight out of the
+-- receive buffer `data` from `pos`, with no reader value per message, and
+-- reads DataRow cells and the CommandComplete tag as Strings in place.
+pfn ep_read_buf(sock, data, pos, columns, rows, tag) do
+  let avail = Bytes.length(data) - pos
+  let need = if avail < 5 do 5 else read_i32(data, pos + 1) + 1 end
+  if need < 5 do
+    Err("invalid message: negative payload length")
+  else if avail < need do
+    match fill(sock, { data: data, pos: pos }, need) do
+    Ok(rb) -> ep_read_buf(sock, rb.data, rb.pos, columns, rows, tag)
+    Err(e) -> Err(e)
+    end
+  else
+    let start = pos + 5
+    let next = pos + need
+    match Bytes.get(data, pos) do
+    68 -> ep_read_buf(sock, data, next, columns, Cons(row_strings(data, start + 2, read_u16(data, start)), rows), tag)
+    67 -> ep_read_buf(sock, data, next, columns, rows, cstring_at(data, start))
+    90 -> Ok((Ok({ columns: columns, rows: List.reverse(rows), tag: tag }), Buffered(rest_buf(data, next))))
+    50 -> ep_read_buf(sock, data, next, columns, rows, tag)
+    49 -> ep_read_buf(sock, data, next, columns, rows, tag)
+    51 -> ep_read_buf(sock, data, next, columns, rows, tag)
+    110 -> ep_read_buf(sock, data, next, columns, rows, tag)
+    t ->
+      match decode_at(t, data, start, need - 5) do
+      Err(e) -> Err(e)
+      Ok(RowDescription(fields)) ->
+        ep_read_buf(sock, data, next, sq_map_field_names(fields, Nil), Nil, tag)
+      Ok(EmptyQueryResponse) ->
+        ep_read_buf(sock, data, next, columns, rows, "")
+      Ok(ErrorResponse(fields)) ->
+        ep_read_error(sock, Buffered(rest_buf(data, next)), fields.code, fields.message)
+      Ok(_) ->
+        -- NoticeResponse, PortalSuspended.
+        ep_read_buf(sock, data, next, columns, rows, tag)
+      end
+    end
+  end end
+end
+
+-- A DataRow's `n` cells from `pos` in `data`, as Strings (None for NULL).
+pfn row_strings(data, pos, n) do
+  if n == 0 do Nil
+  else
+    let len = read_i32(data, pos)
+    if len == -1 do Cons(None, row_strings(data, pos + 4, n - 1))
+    else Cons(Some(string_slice(Bytes.to_string(data), pos + 4, len)), row_strings(data, pos + 4 + len, n - 1))
+    end
+  end
+end
+
+-- The NUL-terminated string at `pos` in `data`.
+pfn cstring_at(data, pos) do
+  let s = Bytes.to_string(data)
+  match string_index_of_from(s, "\x00", pos) do
+  Some(i) -> string_slice(s, pos, i - pos)
+  None    -> string_slice(s, pos, string_byte_length(s) - pos)
+  end
+end
+
+pfn ep_read_unbuf(sock, columns, rows, tag) do
+  match read_msg(sock, Unbuffered) do
   Err(e) -> Err(e)
   Ok((msg, rd1)) ->
     match msg do
     RowDescription(fields) ->
-      ep_read(sock, rd1, sq_map_field_names(fields, Nil), Nil, tag)
+      ep_read_unbuf(sock, sq_map_field_names(fields, Nil), Nil, tag)
     DataRow(cells) ->
-      ep_read(sock, rd1, columns, Cons(sq_row_to_strings(cells), rows), tag)
+      ep_read_unbuf(sock, columns, Cons(sq_row_to_strings(cells), rows), tag)
     CommandComplete(t) ->
-      ep_read(sock, rd1, columns, rows, t)
+      ep_read_unbuf(sock, columns, rows, t)
     EmptyQueryResponse ->
-      ep_read(sock, rd1, columns, rows, "")
+      ep_read_unbuf(sock, columns, rows, "")
     ErrorResponse(fields) ->
       ep_read_error(sock, rd1, fields.code, fields.message)
     ReadyForQuery(_) ->
       Ok((Ok({ columns: columns, rows: List.reverse(rows), tag: tag }), rd1))
     _ ->
       -- ParseComplete, BindComplete, CloseComplete, NoData, NoticeResponse.
-      ep_read(sock, rd1, columns, rows, tag)
+      ep_read_unbuf(sock, columns, rows, tag)
     end
   end
 end
@@ -655,8 +716,20 @@ pfn ep_recv(conn, rd, columns) do
 end
 
 pfn ep_run(conn, msgs, columns) do
-  match ep_send_all(conn.sock, msgs) do
-  Err(e) -> Err(EpIo("exec_prepared send: " ++ e))
+  ep_run_wire(conn, encode_batch(msgs), columns)
+end
+
+-- `ep_run` with the messages already encoded.
+-- The whole exchange (Parse/Bind/Describe/Execute/Sync) goes out in ONE write.
+-- One write per message cost ~40 ms per query on Linux: with Nagle on, every
+-- write after the first waited for the server's ACK of the first, and the
+-- server delays that ACK (it is still waiting for the rest of the request, so
+-- it has nothing to send it with). Measured against Postgres 18: 42.7 ms per
+-- query as five writes, 0.33 ms as one. macOS loopback ACKs at once and never
+-- showed it.
+pfn ep_run_wire(conn, wire, columns) do
+  match Socket.write(conn.sock, wire) do
+  Err(e) -> Err(EpIo("exec_prepared send: " ++ Socket.error_message(e)))
   Ok(_)  -> ep_recv(conn, begin_reader(conn), columns)
   end
 end
@@ -693,10 +766,6 @@ pfn miss_msgs(name, sql, params) do
     Execute("", 0),
     Sync
   ]
-end
-
-pfn hit_msgs(name, params) do
-  [Bind("", name, params), Execute("", 0), Sync]
 end
 
 -- A statement an earlier query of the same batch parses: its column names are
@@ -738,7 +807,7 @@ end
 -- transaction, prepare it again. Inside one the failed statement has already
 -- aborted the transaction, so the error is returned.
 pfn exec_hit(conn, table, sql, params, entry) do
-  match ep_run(conn, hit_msgs(entry.name, params), entry.columns) do
+  match ep_run_wire(conn, hit_wire(entry.name, params), entry.columns) do
   Ok(r) -> Ok(r)
   Err(EpServer(code, msg, status)) ->
     if code == "26000" || code == "0A000" do
@@ -793,23 +862,23 @@ pfn fresh_name(fresh, sql) do
   end
 end
 
--- How to send one query, its messages, and the (sql, name) pairs this group
+-- How to send one query, its wire bytes, and the (sql, name) pairs this group
 -- parses so far (`fresh`), so a repeated SQL text is parsed once per group.
 pfn batch_plan_one(conn, sql, params, fresh) do
   match conn.stmts do
-  None -> (SentUnnamed, unnamed_msgs(sql, params), fresh)
+  None -> (SentUnnamed, encode_batch(unnamed_msgs(sql, params)), fresh)
   Some(table) ->
     match Vault.get(table, sql) do
-    Some(entry) -> (SentHit(entry), hit_msgs(entry.name, params), fresh)
+    Some(entry) -> (SentHit(entry), hit_wire(entry.name, params), fresh)
     None ->
       match fresh_name(fresh, sql) do
-      Some(name) -> (SentDup(name), dup_msgs(name, params), fresh)
+      Some(name) -> (SentDup(name), encode_batch(dup_msgs(name, params)), fresh)
       None ->
         if Vault.size(table) + List.length(fresh) >= stmt_cache_cap do
-          (SentUnnamed, unnamed_msgs(sql, params), fresh)
+          (SentUnnamed, encode_batch(unnamed_msgs(sql, params)), fresh)
         else
           let name = stmt_name(sql)
-          (SentMiss(name), miss_msgs(name, sql, params), Cons((sql, name), fresh))
+          (SentMiss(name), encode_batch(miss_msgs(name, sql, params)), Cons((sql, name), fresh))
         end
       end
     end
@@ -821,8 +890,8 @@ pfn batch_plan(conn, queries, fresh, sent_acc, bytes_acc) do
   match queries do
   Nil -> (List.reverse(sent_acc), String.join(List.reverse(bytes_acc), ""))
   Cons((sql, params), rest) -> do
-    let (how, msgs, fresh2) = batch_plan_one(conn, sql, params, fresh)
-    batch_plan(conn, rest, fresh2, Cons((sql, params, how), sent_acc), Cons(encode_batch(msgs), bytes_acc))
+    let (how, wire, fresh2) = batch_plan_one(conn, sql, params, fresh)
+    batch_plan(conn, rest, fresh2, Cons((sql, params, how), sent_acc), Cons(wire, bytes_acc))
   end
   end
 end

@@ -37,22 +37,23 @@ fn read_i32(b, pos) do
 end
 
 --- Reads a null-terminated C string from bytes starting at `pos`.
---- Returns `(string, next_pos)`.
+--- Returns `(string, next_pos)`. A string missing its NUL runs to the end
+--- of `b` (next_pos is then just past the end).
 ---
 --- march> read_cstring(Bytes.from_list([104, 105, 0]), 0)
 --- ("hi", 3)
 ---
 --- march> read_cstring(Bytes.from_list([0]), 0)
 --- ("", 1)
-pfn read_cstring_go(b, i, acc) do
-  let byte = Bytes.get(b, i)
-  if byte == 0 do (Bytes.to_string(Bytes.from_list(List.reverse(acc))), i + 1)
-  else read_cstring_go(b, i + 1, Cons(byte, acc))
-  end
-end
-
 fn read_cstring(b, pos) do
-  read_cstring_go(b, pos, Nil)
+  let s = Bytes.to_string(b)
+  match string_index_of_from(s, "\x00", pos) do
+  Some(i) -> (string_slice(s, pos, i - pos), i + 1)
+  None    -> do
+    let n = string_byte_length(s)
+    (string_slice(s, pos, n - pos), n + 1)
+  end
+  end
 end
 
 --- Reads a length-prefixed byte field (NULL if length == -1).
@@ -124,14 +125,17 @@ fn parse_field_descs(b, pos, n, acc) do
 end
 
 fn parse_data_columns(b, pos, n) do
-  parse_data_columns_acc(b, pos, n, Nil)
+  data_columns(b, pos, n)
 end
 
-pfn parse_data_columns_acc(b, pos, n, acc) do
-  if n == 0 do List.reverse(acc)
+-- Built front to back (not through an accumulator and a reverse): a row has
+-- a handful of columns, so the recursion stays shallow.
+pfn data_columns(b, pos, n) do
+  if n == 0 do Nil
   else
-    match read_bytes_field(b, pos) do
-    (col, next) -> parse_data_columns_acc(b, next, n - 1, Cons(col, acc))
+    let len = read_i32(b, pos)
+    if len == -1 do Cons(None, data_columns(b, pos + 4, n - 1))
+    else Cons(Some(Bytes.slice(b, pos + 4, len)), data_columns(b, pos + 4 + len, n - 1))
     end
   end
 end
@@ -172,13 +176,15 @@ pfn decode_param_status(payload) do
 end
 
 pfn decode_ready(payload) do
-  let b = Bytes.get(payload, 0)
-  Ok(ReadyForQuery(
-    match b do
-    84 -> InTransaction
-    69 -> InFailedTransaction
-    _  -> Idle
-    end))
+  Ok(ReadyForQuery(ready_status(Bytes.get(payload, 0))))
+end
+
+pfn ready_status(b) do
+  match b do
+  84 -> InTransaction
+  69 -> InFailedTransaction
+  _  -> Idle
+  end
 end
 
 pfn decode_command_complete(payload) do
@@ -219,6 +225,22 @@ fn decode(type_byte, payload) do
   110 -> Ok(NoData)
   115 -> Ok(PortalSuspended)
   _   -> Err("unknown backend message type: " ++ int_to_string(type_byte))
+  end
+end
+
+--- Decodes the message of type `type_byte` whose payload is the `len` bytes
+--- of `data` starting at `start`. The messages of a query's reply are read in
+--- place; the rest go through `decode` on a copy of their payload.
+fn decode_at(type_byte, data, start, len) do
+  match type_byte do
+  68  -> Ok(DataRow(data_columns(data, start + 2, read_u16(data, start))))
+  67  -> match read_cstring(data, start) do (tag, _) -> Ok(CommandComplete(tag)) end
+  90  -> Ok(ReadyForQuery(ready_status(Bytes.get(data, start))))
+  50  -> Ok(BindComplete)
+  49  -> Ok(ParseComplete)
+  51  -> Ok(CloseComplete)
+  110 -> Ok(NoData)
+  _   -> decode(type_byte, Bytes.slice(data, start, len))
   end
 end
 
@@ -348,10 +370,10 @@ fn next_frame(data, pos) do
   end
 end
 
--- Reads more bytes into `rb` until it can hold a message of `total` bytes
--- (one read, unless the reads come back short). The undecoded tail moves to
--- the front of the new buffer; already-decoded bytes are dropped here.
-pfn fill(sock, rb, total) do
+--- Reads more bytes into `rb` until it can hold a message of `total` bytes
+--- (one read, unless the reads come back short). The undecoded tail moves to
+--- the front of the new buffer; already-decoded bytes are dropped here.
+fn fill(sock, rb, total) do
   let have = buffered_len(rb)
   let missing = total - have
   if missing > recv_chunk_size do
@@ -413,11 +435,49 @@ fn read_msg(sock, rd) do
     Ok(msg) -> Ok((msg, Unbuffered))
     Err(e)  -> Err(e)
     end
-  Buffered(rb) ->
-    match recv_msg_buffered(sock, rb) do
-    Ok((msg, rb2)) -> Ok((msg, Buffered(rb2)))
-    Err(e)         -> Err(e)
+  Buffered(rb) -> read_buffered(sock, rb)
+  end
+end
+
+-- `recv_msg_buffered` for `read_msg`, without the intermediate frame and
+-- payload copy: decodes straight out of `rb` and returns the next reader.
+pfn read_buffered(sock, rb) do
+  let data = rb.data
+  let pos = rb.pos
+  let avail = Bytes.length(data) - pos
+  if avail < 5 do
+    refill(sock, rb, 5)
+  else
+    let msg_len = read_i32(data, pos + 1)
+    if msg_len < 4 do
+      Err("invalid message: negative payload length")
+    else
+      let total = msg_len + 1
+      if avail < total do
+        refill(sock, rb, total)
+      else
+        let next = pos + total
+        match decode_at(Bytes.get(data, pos), data, pos + 5, msg_len - 4) do
+        Ok(msg) -> Ok((msg, Buffered(rest_buf(data, next))))
+        Err(e) -> Err(e)
+        end
+      end
     end
+  end
+end
+
+--- The reader state just past a message ending at `next` in `data`: a fully
+--- consumed buffer is dropped, not kept around at its old size.
+fn rest_buf(data, next) do
+  if next >= Bytes.length(data) do empty_buf()
+  else { data: data, pos: next }
+  end
+end
+
+pfn refill(sock, rb, total) do
+  match fill(sock, rb, total) do
+  Ok(rb2) -> read_buffered(sock, rb2)
+  Err(e)  -> Err(e)
   end
 end
 
