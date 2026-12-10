@@ -1,0 +1,249 @@
+-- test/test_batch_live.march
+-- Pipelined batches (Connection.exec_prepared_batch / Db.exec_batch) against a
+-- live PostgreSQL. Same fixture as test_live_postgres.march: 127.0.0.1:5432,
+-- database `depot_test`, a trusted `postgres` superuser.
+
+mod TestBatchLive do
+
+needs IO.NetConnect
+needs IO.Random
+needs IO.Mut
+
+import Connection
+import Db
+
+fn test_config() do
+  default_config("postgres", "depot_test")
+end
+
+fn cached_conn() do
+  match connect(test_config()) do
+  Err(e) -> Err(e)
+  Ok(conn) -> Ok(enable_statement_cache(conn))
+  end
+end
+
+-- The single cell of a one-row, one-column result, or "" when it is not one.
+fn cell(res) do
+  match res do
+  Ok(r) ->
+    match r.rows do
+    Cons(Cons(Some(s), Nil), Nil) -> s
+    _ -> ""
+    end
+  Err(e) -> "ERR " ++ e
+  end
+end
+
+fn columns(res) do
+  match res do
+  Ok(r) -> String.join(r.columns, ",")
+  Err(e) -> "ERR " ++ e
+  end
+end
+
+fn is_err(res) do
+  match res do
+  Ok(_) -> false
+  Err(_) -> true
+  end
+end
+
+fn cells(batch) do
+  match batch do
+  Ok(results) -> String.join(List.map(results, fn r -> cell(r)), ",")
+  Err(e) -> "BATCH ERR " ++ e
+  end
+end
+
+fn results(batch) do
+  match batch do
+  Ok(rs) -> rs
+  Err(_) -> Nil
+  end
+end
+
+fn nth(xs, i) do
+  match xs do
+  Nil -> Err("missing")
+  Cons(x, rest) -> if i == 0 do x else nth(rest, i - 1) end
+  end
+end
+
+-- How many statements this backend holds under depot's names.
+fn depot_stmts(conn) do
+  cell(simple_query(conn, "SELECT count(*) FROM pg_prepared_statements WHERE name LIKE 'depot\\_%'"))
+end
+
+fn plus_one(n) do
+  ("SELECT $1::int + 1 AS n", [ParamText(int_to_string(n))])
+end
+
+fn plus_ones(i, n, acc) do
+  if i > n do List.reverse(acc) else plus_ones(i + 1, n, Cons(plus_one(i), acc)) end
+end
+
+fn expected(i, n, acc) do
+  if i > n do String.join(List.reverse(acc), ",")
+  else expected(i + 1, n, Cons(int_to_string(i + 1), acc))
+  end
+end
+
+test "a batch returns one result per query, in order, and parses repeated SQL once" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let first = exec_prepared_batch(conn, plus_ones(1, 20, Nil))
+    let held = depot_stmts(conn)
+    let second = exec_prepared_batch(conn, plus_ones(21, 25, Nil))
+    let single = exec_prepared(conn, "SELECT $1::int + 1 AS n", [ParamText("99")])
+    let held_after = depot_stmts(conn)
+    let _ = Connection.close(conn)
+    let _ = assert cells(first) == expected(1, 20, Nil)
+    let _ = assert columns(nth(results(first), 0)) == "n"
+    let _ = assert columns(nth(results(first), 19)) == "n"
+    let _ = assert held == "1"
+    let _ = assert cells(second) == expected(21, 25, Nil)
+    let _ = assert columns(nth(results(second), 4)) == "n"
+    let _ = assert cell(single) == "100"
+    assert held_after == "1"
+  end
+end
+
+test "a batch without the statement cache uses the unnamed statement" do
+  match connect(test_config()) do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let r = exec_prepared_batch(conn, [
+      ("SELECT $1::int AS n", [ParamText("7")]),
+      ("SELECT $1::text AS s", [ParamText("x")])
+    ])
+    let held = depot_stmts(conn)
+    let _ = Connection.close(conn)
+    let _ = assert cells(r) == "7,x"
+    let _ = assert columns(nth(results(r), 1)) == "s"
+    assert held == "0"
+  end
+end
+
+test "a failing query fails alone; the ones around it still run" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let r = exec_prepared_batch(conn, [
+      ("SELECT $1::int AS n", [ParamText("1")]),
+      ("SELECT 10 / $1::int AS q", [ParamText("0")]),
+      ("SELEC nope", Nil),
+      ("SELECT 10 / $1::int AS q", [ParamText("5")]),
+      ("SELECT $1::int AS n", [ParamText("3")])
+    ])
+    let after = cell(exec_prepared(conn, "SELECT 10 / $1::int AS q", [ParamText("2")]))
+    let _ = Connection.close(conn)
+    let rs = results(r)
+    let _ = assert List.length(rs) == 5
+    let _ = assert cell(nth(rs, 0)) == "1"
+    let _ = assert is_err(nth(rs, 1))
+    let _ = assert is_err(nth(rs, 2))
+    let _ = assert cell(nth(rs, 3)) == "2"
+    let _ = assert cell(nth(rs, 4)) == "3"
+    assert after == "5"
+  end
+end
+
+test "a batch re-prepares statements the server dropped (26000)" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let _ = exec_prepared(conn, "SELECT $1::int + 1 AS n", [ParamText("1")])
+    let _ = simple_query(conn, "DEALLOCATE ALL")
+    let r = exec_prepared_batch(conn, plus_ones(1, 3, Nil))
+    let held = depot_stmts(conn)
+    let _ = Connection.close(conn)
+    let _ = assert cells(r) == "2,3,4"
+    assert held == "1"
+  end
+end
+
+test "inside a transaction a failed query aborts the rest of the batch" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let _ = simple_query(conn, "BEGIN")
+    let r = exec_prepared_batch(conn, [
+      ("SELECT $1::int AS n", [ParamText("1")]),
+      ("SELECT 1 / $1::int AS q", [ParamText("0")]),
+      ("SELECT $1::int AS n", [ParamText("3")])
+    ])
+    let _ = simple_query(conn, "ROLLBACK")
+    let after = cell(exec_prepared(conn, "SELECT $1::int AS n", [ParamText("4")]))
+    let _ = Connection.close(conn)
+    let rs = results(r)
+    let _ = assert cell(nth(rs, 0)) == "1"
+    let _ = assert is_err(nth(rs, 1))
+    let _ = assert is_err(nth(rs, 2))
+    assert after == "4"
+  end
+end
+
+test "a batch over one group (150 queries) and large rows stays in step" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let many = exec_prepared_batch(conn, plus_ones(1, 150, Nil))
+    let big = exec_prepared_batch(conn, [
+      ("SELECT repeat($1, 300000)", [ParamText("a")]),
+      ("SELECT repeat($1, 300000)", [ParamText("b")]),
+      ("SELECT $1::int AS n", [ParamText("5")])
+    ])
+    let after = cell(simple_query(conn, "SELECT 'ok'"))
+    let _ = Connection.close(conn)
+    let bs = results(big)
+    let _ = assert cells(many) == expected(1, 150, Nil)
+    let _ = assert String.byte_size(cell(nth(bs, 0))) == 300000
+    let _ = assert String.slice(cell(nth(bs, 1)), 299999, 1) == "b"
+    let _ = assert cell(nth(bs, 2)) == "5"
+    assert after == "ok"
+  end
+end
+
+test "an empty batch sends nothing" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let r = exec_prepared_batch(conn, Nil)
+    let after = cell(simple_query(conn, "SELECT 'ok'"))
+    let _ = Connection.close(conn)
+    let _ = assert List.length(results(r)) == 0
+    let _ = assert is_err(r) == false
+    assert after == "ok"
+  end
+end
+
+test "Db.exec_batch pipelines on Postgres" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let db = Db.from_postgres(conn)
+    let r = Db.exec_batch(db, plus_ones(1, 4, Nil))
+    let _ = Db.close(db)
+    assert cells(r) == "2,3,4,5"
+  end
+end
+
+end -- mod TestBatchLive

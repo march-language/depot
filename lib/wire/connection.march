@@ -607,47 +607,57 @@ pfn ep_error_message(e) do
   end
 end
 
-pfn ep_recv(conn, rd, columns, rows, tag) do
-  match read_msg(conn.sock, rd) do
-  Err(e) -> Err(EpIo(e))
+-- Reads one exchange's reply with `rd`, up to its ReadyForQuery. Returns
+-- `Ok((outcome, rd1))`: the query's own outcome (its rows, or the server's
+-- ErrorResponse as `EpServer`) and the reader positioned just past the
+-- ReadyForQuery, ready for the next exchange of a batch. `Err` is an I/O
+-- error: the connection is suspect and nothing after it can be read.
+pfn ep_read(sock, rd, columns, rows, tag) do
+  match read_msg(sock, rd) do
+  Err(e) -> Err(e)
   Ok((msg, rd1)) ->
     match msg do
     RowDescription(fields) ->
-      ep_recv(conn, rd1, sq_map_field_names(fields, Nil), Nil, tag)
+      ep_read(sock, rd1, sq_map_field_names(fields, Nil), Nil, tag)
     DataRow(cells) ->
-      ep_recv(conn, rd1, columns, Cons(sq_row_to_strings(cells), rows), tag)
+      ep_read(sock, rd1, columns, Cons(sq_row_to_strings(cells), rows), tag)
     CommandComplete(t) ->
-      ep_recv(conn, rd1, columns, rows, t)
+      ep_read(sock, rd1, columns, rows, t)
     EmptyQueryResponse ->
-      ep_recv(conn, rd1, columns, rows, "")
+      ep_read(sock, rd1, columns, rows, "")
     ErrorResponse(fields) ->
-      ep_drain_error(conn, rd1, fields.code, fields.message)
-    ReadyForQuery(_) -> do
-      park_reader(conn, rd1)
-      Ok({ columns: columns, rows: List.reverse(rows), tag: tag })
-    end
+      ep_read_error(sock, rd1, fields.code, fields.message)
+    ReadyForQuery(_) ->
+      Ok((Ok({ columns: columns, rows: List.reverse(rows), tag: tag }), rd1))
     _ ->
       -- ParseComplete, BindComplete, CloseComplete, NoData, NoticeResponse.
-      ep_recv(conn, rd1, columns, rows, tag)
+      ep_read(sock, rd1, columns, rows, tag)
     end
   end
 end
 
-pfn ep_drain_error(conn, rd, code, error_msg) do
-  match read_msg(conn.sock, rd) do
-  Err(e)                           -> Err(EpIo(e))
-  Ok((ReadyForQuery(status), rd1)) -> do
-    park_reader(conn, rd1)
-    Err(EpServer(code, error_msg, status))
+pfn ep_read_error(sock, rd, code, error_msg) do
+  match read_msg(sock, rd) do
+  Err(e)                           -> Err(e)
+  Ok((ReadyForQuery(status), rd1)) -> Ok((Err(EpServer(code, error_msg, status)), rd1))
+  Ok((_, rd1))                     -> ep_read_error(sock, rd1, code, error_msg)
   end
-  Ok((_, rd1))                     -> ep_drain_error(conn, rd1, code, error_msg)
+end
+
+pfn ep_recv(conn, rd, columns) do
+  match ep_read(conn.sock, rd, columns, Nil, "") do
+  Err(e) -> Err(EpIo(e))
+  Ok((outcome, rd1)) -> do
+    park_reader(conn, rd1)
+    outcome
+  end
   end
 end
 
 pfn ep_run(conn, msgs, columns) do
   match ep_send_all(conn.sock, msgs) do
   Err(e) -> Err(EpIo("exec_prepared send: " ++ e))
-  Ok(_)  -> ep_recv(conn, begin_reader(conn), columns, Nil, "")
+  Ok(_)  -> ep_recv(conn, begin_reader(conn), columns)
   end
 end
 
@@ -662,43 +672,56 @@ pfn stmt_name(sql) do
   "depot_" ++ String.slice(sha256(Bytes.from_string(sql)), 0, 32)
 end
 
--- Parse into the unnamed statement every time (the cache is off or full).
-pfn exec_unnamed(conn, sql, params) do
-  -- Describe the portal after Bind so the server returns a RowDescription
-  -- (column names). Without it the extended-query flow yields only DataRows,
-  -- leaving result.columns empty (breaks column-name lookups, e.g. preload).
-  let msgs = [
-    Parse("", sql, Nil),
-    Bind("", "", params),
+-- The messages of one exchange, by how its statement is prepared. Every one
+-- ends in its own Sync, so in a batch each query succeeds or fails on its own.
+-- Describe the portal after Bind so the server returns a RowDescription
+-- (column names). Without it the extended-query flow yields only DataRows,
+-- leaving result.columns empty (breaks column-name lookups, e.g. preload).
+pfn unnamed_msgs(sql, params) do
+  [Parse("", sql, Nil), Bind("", "", params), Describe(DescribePortal("")), Execute("", 0), Sync]
+end
+
+-- The Close clears a statement of that name left on the server (one whose
+-- run failed after the Parse, or one evicted on 0A000); closing a missing
+-- statement is not an error.
+pfn miss_msgs(name, sql, params) do
+  [
+    Message.Close(CloseStatement(name)),
+    Parse(name, sql, Nil),
+    Bind("", name, params),
     Describe(DescribePortal("")),
     Execute("", 0),
     Sync
   ]
-  match ep_run(conn, msgs, Nil) do
+end
+
+pfn hit_msgs(name, params) do
+  [Bind("", name, params), Execute("", 0), Sync]
+end
+
+-- A statement an earlier query of the same batch parses: its column names are
+-- not cached yet, so this run describes its own portal.
+pfn dup_msgs(name, params) do
+  [Bind("", name, params), Describe(DescribePortal("")), Execute("", 0), Sync]
+end
+
+-- Parse into the unnamed statement every time (the cache is off or full).
+pfn exec_unnamed(conn, sql, params) do
+  match ep_run(conn, unnamed_msgs(sql, params), Nil) do
   Ok(r)  -> Ok(r)
   Err(e) -> Err(ep_error_message(e))
   end
 end
 
 -- First run of `sql` on this connection: parse it under its stable name and
--- cache the name with the column names the portal describes. The Close
--- clears a statement of that name left on the server (one whose run failed
--- after the Parse, or one evicted on 0A000); closing a missing statement is
--- not an error. All six messages go in one write.
+-- cache the name with the column names the portal describes. All six
+-- messages go in one write.
 pfn exec_miss(conn, table, sql, params) do
   if Vault.size(table) >= stmt_cache_cap do
     exec_unnamed(conn, sql, params)
   else
     let name = stmt_name(sql)
-    let msgs = [
-      Message.Close(CloseStatement(name)),
-      Parse(name, sql, Nil),
-      Bind("", name, params),
-      Describe(DescribePortal("")),
-      Execute("", 0),
-      Sync
-    ]
-    match ep_run(conn, msgs, Nil) do
+    match ep_run(conn, miss_msgs(name, sql, params), Nil) do
     Ok(r) -> do
       let _ = Vault.set(table, sql, { name: name, columns: r.columns })
       Ok(r)
@@ -715,8 +738,7 @@ end
 -- transaction, prepare it again. Inside one the failed statement has already
 -- aborted the transaction, so the error is returned.
 pfn exec_hit(conn, table, sql, params, entry) do
-  let msgs = [Bind("", entry.name, params), Execute("", 0), Sync]
-  match ep_run(conn, msgs, entry.columns) do
+  match ep_run(conn, hit_msgs(entry.name, params), entry.columns) do
   Ok(r) -> Ok(r)
   Err(EpServer(code, msg, status)) ->
     if code == "26000" || code == "0A000" do
@@ -748,6 +770,172 @@ fn exec_prepared(conn, sql, params) do
     None        -> exec_miss(conn, table, sql, params)
     end
   end
+end
+
+
+-- ---- Pipelined batches ----
+
+--- How one query of a batch was sent: through the unnamed statement, as a
+--- cached statement, parsed under `name` by this batch, or as a run of a
+--- statement an earlier query of the batch parses.
+type BatchSent = SentUnnamed | SentHit(StmtEntry) | SentMiss(String) | SentDup(String)
+
+-- The most queries one write carries. The whole group is written before any
+-- reply is read, so it must fit in the socket buffers: a write the server is
+-- not reading (it is blocked writing replies nobody reads yet) would never
+-- finish. Larger batches go out in groups of this size, one round trip each.
+let batch_group_size = 64
+
+pfn fresh_name(fresh, sql) do
+  match fresh do
+  Nil -> None
+  Cons((s, name), rest) -> if s == sql do Some(name) else fresh_name(rest, sql) end
+  end
+end
+
+-- How to send one query, its messages, and the (sql, name) pairs this group
+-- parses so far (`fresh`), so a repeated SQL text is parsed once per group.
+pfn batch_plan_one(conn, sql, params, fresh) do
+  match conn.stmts do
+  None -> (SentUnnamed, unnamed_msgs(sql, params), fresh)
+  Some(table) ->
+    match Vault.get(table, sql) do
+    Some(entry) -> (SentHit(entry), hit_msgs(entry.name, params), fresh)
+    None ->
+      match fresh_name(fresh, sql) do
+      Some(name) -> (SentDup(name), dup_msgs(name, params), fresh)
+      None ->
+        if Vault.size(table) + List.length(fresh) >= stmt_cache_cap do
+          (SentUnnamed, unnamed_msgs(sql, params), fresh)
+        else
+          let name = stmt_name(sql)
+          (SentMiss(name), miss_msgs(name, sql, params), Cons((sql, name), fresh))
+        end
+      end
+    end
+  end
+end
+
+-- Plans a group: each query with how it was sent, and all their bytes.
+pfn batch_plan(conn, queries, fresh, sent_acc, bytes_acc) do
+  match queries do
+  Nil -> (List.reverse(sent_acc), String.join(List.reverse(bytes_acc), ""))
+  Cons((sql, params), rest) -> do
+    let (how, msgs, fresh2) = batch_plan_one(conn, sql, params, fresh)
+    batch_plan(conn, rest, fresh2, Cons((sql, params, how), sent_acc), Cons(encode_batch(msgs), bytes_acc))
+  end
+  end
+end
+
+-- Reads one reply per query, in order, all through the same reader.
+pfn batch_read(sock, rd, sent, acc) do
+  match sent do
+  Nil -> Ok((List.reverse(acc), rd))
+  Cons((sql, params, how), rest) -> do
+    let columns = match how do
+      SentHit(entry) -> entry.columns
+      _ -> Nil
+    end
+    match ep_read(sock, rd, columns, Nil, "") do
+    Err(e) -> Err(e)
+    Ok((outcome, rd1)) -> batch_read(sock, rd1, rest, Cons((sql, params, how, outcome), acc))
+    end
+  end
+  end
+end
+
+-- One query's result, once the whole group has been read: caches a statement
+-- the batch parsed, and handles a stale cached statement as `exec_hit` does
+-- (drop it, and outside a transaction run the query again on its own).
+pfn batch_finish(conn, sql, params, how, outcome) do
+  match outcome do
+  Ok(r) -> do
+    let _ = match (conn.stmts, how) do
+      (Some(table), SentMiss(name)) -> do
+        let _ = Vault.set(table, sql, { name: name, columns: r.columns })
+        ()
+      end
+      _ -> ()
+    end
+    Ok(r)
+  end
+  Err(EpServer(code, msg, status)) ->
+    match (conn.stmts, how) do
+    (Some(table), SentHit(_)) -> batch_retry(conn, table, sql, params, code, msg, status)
+    (Some(table), SentDup(_)) -> batch_retry(conn, table, sql, params, code, msg, status)
+    _ -> Err(msg)
+    end
+  Err(e) -> Err(ep_error_message(e))
+  end
+end
+
+pfn batch_retry(conn, table, sql, params, code, msg, status) do
+  if code == "26000" || code == "0A000" do
+    let _ = Vault.drop(table, sql)
+    match status do
+    Idle -> exec_prepared(conn, sql, params)
+    _    -> Err(msg)
+    end
+  else
+    Err(msg)
+  end
+end
+
+pfn batch_run(conn, group) do
+  let (sent, bytes) = batch_plan(conn, group, Nil, Nil, Nil)
+  match Socket.write(conn.sock, bytes) do
+  Err(e) -> Err("exec_prepared_batch send: " ++ Socket.error_message(e))
+  Ok(_) ->
+    match batch_read(conn.sock, begin_reader(conn), sent, Nil) do
+    Err(e) -> Err(e)
+    Ok((items, rd)) -> do
+      park_reader(conn, rd)
+      Ok(List.map(items, fn it -> match it do
+        (sql, params, how, outcome) -> batch_finish(conn, sql, params, how, outcome)
+      end))
+    end
+    end
+  end
+end
+
+pfn take_n(xs, n, acc) do
+  if n <= 0 do (List.reverse(acc), xs)
+  else
+    match xs do
+    Nil -> (List.reverse(acc), Nil)
+    Cons(x, rest) -> take_n(rest, n - 1, Cons(x, acc))
+    end
+  end
+end
+
+pfn batch_groups(conn, queries, acc) do
+  match queries do
+  Nil -> Ok(List.reverse(acc))
+  _ -> do
+    let (group, rest) = take_n(queries, batch_group_size, Nil)
+    match batch_run(conn, group) do
+    Err(e) -> Err(e)
+    Ok(results) -> batch_groups(conn, rest, List.fold_left(results, acc, fn (a, r) -> Cons(r, a)))
+    end
+  end
+  end
+end
+
+--- Runs several parameterized queries in one round trip (Postgres pipelining):
+--- every query's messages go out in one write, then the replies are read in
+--- order. `queries` is a list of `(sql, params)`.
+---
+--- Each query has its own Sync, so each succeeds or fails on its own, as if
+--- run with `exec_prepared` one after another: the result list has one
+--- `Ok({ columns, rows, tag })` or `Err(String)` per query, in order. Inside a
+--- transaction a failed query aborts it, and the queries after it fail too.
+--- The statement cache is used as by `exec_prepared`; a SQL text repeated in
+--- the batch is parsed once.
+---
+--- Returns `Err(String)` for an I/O error (the connection is broken; discard
+--- it). Batches over 64 queries go out 64 at a time, one round trip each.
+fn exec_prepared_batch(conn, queries) do
+  batch_groups(conn, queries, Nil)
 end
 
 end
