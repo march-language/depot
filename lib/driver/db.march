@@ -69,6 +69,18 @@ fn exec(conn, sql, params) do
   end
 end
 
+--- Execute several parameterized queries in one round trip. `queries` is a
+--- list of `(sql, params)`; the result has one `Ok(result)` or `Err(String)`
+--- per query, in order, as if each had been run with `exec`. On Postgres the
+--- queries are pipelined (see `Connection.exec_prepared_batch`); `Err` for the
+--- whole batch means the connection failed. SQLite runs them one by one.
+fn exec_batch(conn, queries) do
+  match conn do
+  PostgresConn(c) -> Connection.exec_prepared_batch(c, queries)
+  SqliteConn(s)   -> Ok(List.map(queries, fn q -> match q do (sql, params) -> s.exec(sql, params) end))
+  end
+end
+
 --- Execute a simple (non-parameterized) SQL statement.
 fn query(conn, sql) do
   match conn do
