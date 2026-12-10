@@ -78,35 +78,118 @@ mod Pool do
   --- marker (a slot claim, or the waiters flag).
   type PoolSlot = SlotConn(DbConn) | SlotMark
 
+  -- Slot and claim keys come from literals for the first 32 slots, so the
+  -- checkout fast path builds no strings (each key was two allocations, and
+  -- a checkout and checkin built up to six of them).
   fn slot_key(i) do
-    "c" ++ int_to_string(i)
+    match i do
+    0 -> "c0"
+    1 -> "c1"
+    2 -> "c2"
+    3 -> "c3"
+    4 -> "c4"
+    5 -> "c5"
+    6 -> "c6"
+    7 -> "c7"
+    8 -> "c8"
+    9 -> "c9"
+    10 -> "c10"
+    11 -> "c11"
+    12 -> "c12"
+    13 -> "c13"
+    14 -> "c14"
+    15 -> "c15"
+    16 -> "c16"
+    17 -> "c17"
+    18 -> "c18"
+    19 -> "c19"
+    20 -> "c20"
+    21 -> "c21"
+    22 -> "c22"
+    23 -> "c23"
+    24 -> "c24"
+    25 -> "c25"
+    26 -> "c26"
+    27 -> "c27"
+    28 -> "c28"
+    29 -> "c29"
+    30 -> "c30"
+    31 -> "c31"
+    _ -> "c" ++ int_to_string(i)
+    end
   end
 
   fn claim_key(i) do
-    "k" ++ int_to_string(i)
+    match i do
+    0 -> "k0"
+    1 -> "k1"
+    2 -> "k2"
+    3 -> "k3"
+    4 -> "k4"
+    5 -> "k5"
+    6 -> "k6"
+    7 -> "k7"
+    8 -> "k8"
+    9 -> "k9"
+    10 -> "k10"
+    11 -> "k11"
+    12 -> "k12"
+    13 -> "k13"
+    14 -> "k14"
+    15 -> "k15"
+    16 -> "k16"
+    17 -> "k17"
+    18 -> "k18"
+    19 -> "k19"
+    20 -> "k20"
+    21 -> "k21"
+    22 -> "k22"
+    23 -> "k23"
+    24 -> "k24"
+    25 -> "k25"
+    26 -> "k26"
+    27 -> "k27"
+    28 -> "k28"
+    29 -> "k29"
+    30 -> "k30"
+    31 -> "k31"
+    _ -> "k" ++ int_to_string(i)
+    end
   end
 
   fn table_name(id) do
-    "depot.pool." ++ int_to_string(id)
+    match id do
+    1 -> "depot.pool.1"
+    2 -> "depot.pool.2"
+    3 -> "depot.pool.3"
+    4 -> "depot.pool.4"
+    5 -> "depot.pool.5"
+    6 -> "depot.pool.6"
+    7 -> "depot.pool.7"
+    8 -> "depot.pool.8"
+    _ -> "depot.pool." ++ int_to_string(id)
+    end
   end
 
   -- Takes the connection in slot i, if there is one and no other taker has
   -- it claimed.
   fn take_slot(table, i) do
-    if Vault.has(table, slot_key(i)) do
-      if Vault.put_new(table, claim_key(i), SlotMark) do
+    let sk = slot_key(i)
+    if Vault.has(table, sk) do
+      let ck = claim_key(i)
+      if Vault.put_new(table, ck, SlotMark) do
         -- Drop the slot only if it held a connection: an empty slot can be
         -- filled by a checkin at any moment (put_new needs no claim), and
         -- dropping it then would lose that connection.
         let got =
-          match Vault.get(table, slot_key(i)) do
+          match Vault.get(table, sk) do
           Some(SlotConn(conn)) -> do
-            let _ = Vault.drop(table, slot_key(i))
+            let _ = Vault.drop(table, sk)
             Some(conn)
           end
           _ -> None
           end
-        let _ = Vault.drop(table, claim_key(i))
+        let _ = Vault.drop(table, ck)
         got
       else
         None
@@ -640,15 +723,26 @@ mod Pool do
   -- (`id` and `slots` are plain Int fields of its state). `None` before
   -- PoolInit has run, or for a pool without a table: use the actor.
   fn shared_table(pool) do
+    match idle_table(pool) do
+    Some(table) -> Some((table, actor_get_int(pool, 4)))
+    None -> None
+    end
+  end
+
+  -- The table alone, with the slot count left in the actor (read it with
+  -- `actor_get_int(pool, 4)`): no tuple to build. Once a pool has a table it
+  -- keeps it for the life of the process (shutdown drains it but never
+  -- drops it), so a caller may hold the handle across a checkout and the
+  -- matching checkin instead of looking it up twice.
+  fn idle_table(pool) do
     let id = actor_get_int(pool, 2)
-    let n = actor_get_int(pool, 4)
-    if id <= 0 || n <= 0 do
+    if id <= 0 || actor_get_int(pool, 4) <= 0 do
       None
     else
       do
         let found : Result(Option(Vault(PoolSlot)), CapError) = Vault.whereis(table_name(id))
         match found do
-        Ok(Some(table)) -> Some((table, n))
+        Ok(Some(table)) -> Some(table)
         _ -> None
         end
       end
@@ -656,9 +750,34 @@ mod Pool do
   end
 
   fn fast_checkout(pool) do
-    match shared_table(pool) do
+    take_from(pool, idle_table(pool))
+  end
+
+  fn take_from(pool, found) do
+    match found do
     None -> None
-    Some((table, n)) -> take_idle(table, n)
+    Some(table) -> take_idle(table, actor_get_int(pool, 4))
+    end
+  end
+
+  -- checkout and checkin with the table already looked up (see idle_table).
+  fn checkout_from(pool, found) do
+    match take_from(pool, found) do
+    Some(conn) -> Ok(conn)
+    None -> call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
+    end
+  end
+
+  fn checkin_to(pool, found, conn) do
+    match found do
+    None -> send(pool, Checkin(conn))
+    Some(table) ->
+      if put_idle(table, actor_get_int(pool, 4), conn) do
+        -- Park first, read the flag second (see "Shared idle slots").
+        if Vault.has(table, "w") do send(pool, Poke) else Some(()) end
+      else
+        send(pool, Checkin(conn))
+      end
     end
   end
 
@@ -699,10 +818,7 @@ mod Pool do
   --- back to opening their own connection turned a burst of requests into a
   --- burst of new connections, until the server refused them.
   fn checkout(pool) do
-    match fast_checkout(pool) do
-    Some(conn) -> Ok(conn)
-    None -> call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
-    end
+    checkout_from(pool, idle_table(pool))
   end
 
   --- Like `checkout`, but fails at once with `"no connection available"`
@@ -737,16 +853,7 @@ mod Pool do
   --- Returns `Some(())` when the connection went back (`None` if it had to
   --- go through the pool actor and the actor has stopped).
   fn checkin(pool, conn) do
-    match shared_table(pool) do
-    None -> send(pool, Checkin(conn))
-    Some((table, n)) ->
-      if put_idle(table, n, conn) do
-        -- Park first, read the flag second (see "Shared idle slots").
-        if Vault.has(table, "w") do send(pool, Poke) else Some(()) end
-      else
-        send(pool, Checkin(conn))
-      end
-    end
+    checkin_to(pool, idle_table(pool), conn)
   end
 
   --- Closes a checked-out connection instead of returning it to the pool,
@@ -765,13 +872,15 @@ mod Pool do
   --- kept a connection checked out for ever, and after `max_size` of them no
   --- checkout could succeed.
   fn with_conn(pool, callback) do
-    match checkout(pool) do
+    -- One table lookup serves both the checkout and the checkin.
+    let found = idle_table(pool)
+    match checkout_from(pool, found) do
     Ok(conn) -> do
       -- __try_call_val, not __try_call: the callback's result may be a heap
       -- value, which only the value-carrying variant preserves.
       match __try_call_val(fn _ -> callback(conn)) do
       Ok(result) -> do
-        let _ = checkin(pool, conn)
+        let _ = checkin_to(pool, found, conn)
         Ok(result)
       end
       Err(msg) -> do
@@ -792,7 +901,8 @@ mod Pool do
   --- and fail every request it was handed. The ping costs one round trip on
   --- the error path only. A checkout failure comes back as `Err(reason)`.
   fn with_conn_result(pool, callback) do
-    match checkout(pool) do
+    let found = idle_table(pool)
+    match checkout_from(pool, found) do
     Err(reason) -> Err(reason)
     Ok(conn) -> do
       match __try_call_val(fn _ -> callback(conn)) do
@@ -801,13 +911,13 @@ mod Pool do
         panic(msg)
       end
       Ok(Ok(v)) -> do
-        let _ = checkin(pool, conn)
+        let _ = checkin_to(pool, found, conn)
         Ok(v)
       end
       Ok(Err(e)) -> do
         let _ =
           match Db.ping(conn) do
-          Ok(_) -> checkin(pool, conn)
+          Ok(_) -> checkin_to(pool, found, conn)
           Err(_) -> discard(pool, conn)
           end
         Err(e)

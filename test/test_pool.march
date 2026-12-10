@@ -120,4 +120,21 @@ test "DbConn is the checkout type (structural)" do
   end
 end
 
+pfn keys_match(i, n) do
+  if i >= n do
+    true
+  else
+    Pool.slot_key(i) == "c" ++ int_to_string(i)
+      && Pool.claim_key(i) == "k" ++ int_to_string(i)
+      && Pool.table_name(i) == "depot.pool." ++ int_to_string(i)
+      && keys_match(i + 1, n)
+  end
+end
+
+test "slot, claim and table keys match their formulas past the literal tables" do
+  -- The first keys are literals (no string building on the checkout path);
+  -- they must agree with the formula, which still covers larger indexes.
+  assert keys_match(0, 70)
+end
+
 end -- mod TestPool
