@@ -95,6 +95,9 @@ jobs:
       # turn depot's CI red with nothing to fix on depot's side. Bump this
       # pin deliberately when picking up new march changes.
       #
+      # 2026-12-17: the v0.10.0 release tag, matching .march-version. depot
+      # needed no source changes for it.
+      #
       # 2026-12-06: the v0.9.0 release tag, matching .march-version (was march
       # main at 97f4642 while 0.9.0 was unreleased).
       #
@@ -115,7 +118,7 @@ jobs:
       - name: Set up March
         uses: march-language/setup-march@main
         with:
-          march-version: v0.9.0
+          march-version: v0.10.0
 
       # Use the toolchain setup-march just built from source (at the pin above),
       # not the release .march-version names. The release binaries are
