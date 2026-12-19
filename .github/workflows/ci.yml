@@ -95,6 +95,10 @@ jobs:
       # turn depot's CI red with nothing to fix on depot's side. Bump this
       # pin deliberately when picking up new march changes.
       #
+      # 2026-12-19: march main f88b27f9, for typed Actor.call (#1570/#1571).
+      # The pool's call sites use the untyped form (actor_call_untyped /
+      # actor_reply_untyped). Matches .march-version.
+      #
       # 2026-12-17: the v0.10.0 release tag, matching .march-version. depot
       # needed no source changes for it.
       #
@@ -118,7 +122,7 @@ jobs:
       - name: Set up March
         uses: march-language/setup-march@main
         with:
-          march-version: v0.10.0
+          march-version: f88b27f9c
 
       # Use the toolchain setup-march just built from source (at the pin above),
       # not the release .march-version names. The release binaries are
