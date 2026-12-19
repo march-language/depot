@@ -300,6 +300,117 @@ mod TestPoolLive do
     end
   end
 
+  -- Checks out from another task, after `ms`.
+  fn checkout_later(pool, ms) do
+    Authority.must(Task.async(fn () ->
+      let _ = sleep_ms(ms)
+      Pool.checkout(pool)
+    ))
+  end
+
+  -- Waits (up to `tries` x 10 ms) until `n` checkouts are queued.
+  fn queued(pool, n, tries) do
+    if (Pool.stats(pool)).waiting_count == n do
+      true
+    else
+      if tries == 0 do
+        false
+      else
+        do
+          let _ = sleep_ms(10)
+          queued(pool, n, tries - 1)
+        end
+      end
+    end
+  end
+
+  test "waiting checkouts are served oldest first" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let pid1 = backend_pid(held)
+      let first = checkout_later(pool, 0)
+      assert queued(pool, 1, 200)
+      let second = checkout_later(pool, 0)
+      assert queued(pool, 2, 200)
+      -- One connection comes back: the older waiter gets it, the newer
+      -- keeps waiting.
+      let _ = Pool.checkin(pool, held)
+      match task_await_unwrap(first) do
+      Err(e) -> assert e == "first waiter"
+      Ok(got) -> do
+        assert backend_pid(got) == pid1
+        assert (Pool.stats(pool)).waiting_count == 1
+        assert Option.is_none(task_poll(second))
+        let _ = Pool.checkin(pool, got)
+        assert true
+      end
+      end
+      match task_await_unwrap(second) do
+      Err(e) -> assert e == "second waiter"
+      Ok(got2) -> do
+        assert backend_pid(got2) == pid1
+        let _ = Pool.checkin(pool, got2)
+        assert true
+      end
+      end
+      assert settled(pool, 1, 0, 200)
+      assert (Pool.stats(pool)).waiting_count == 0
+    end
+    end
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
+  test "shutdown turns away a waiting checkout" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let waiter = checkout_later(pool, 0)
+      assert queued(pool, 1, 200)
+      let _ = Pool.shutdown(pool)
+      -- Refused at shutdown, not left to time out ("no connection
+      -- available").
+      assert checkout_error(task_await_unwrap(waiter)) == "pool shut down"
+      assert (Pool.stats(pool)).waiting_count == 0
+      let _ = Pool.checkin(pool, held)
+      assert settled(pool, 0, 0, 200)
+    end
+    end
+  end
+
+  test "an expired waiter is not handed a connection afterwards" do
+    let pool = live_pool(1, 1)
+    assert settled(pool, 1, 0, 200)
+    match Pool.checkout(pool) do
+    Err(e) -> assert e == "first checkout"
+    Ok(held) -> do
+      let early = checkout_later(pool, 0)
+      assert queued(pool, 1, 200)
+      -- Joins the line 1 s after `early`, so `early` expires first.
+      let late = checkout_later(pool, 1000)
+      assert checkout_error(task_await_unwrap(early)) == "no connection available"
+      assert queued(pool, 1, 200)
+      let _ = Pool.checkin(pool, held)
+      -- The connection goes to the waiter still in line.
+      match task_await_unwrap(late) do
+      Err(e) -> assert e == "late waiter"
+      Ok(got) -> do
+        let _ = Pool.checkin(pool, got)
+        assert true
+      end
+      end
+      assert settled(pool, 1, 0, 200)
+    end
+    end
+    let _ = Pool.shutdown(pool)
+    assert true
+  end
+
   test "concurrent checkouts and checkins keep every connection accounted for" do
     -- 8 tasks share 2 connections, so checkouts keep queueing behind the
     -- connections checked back in.

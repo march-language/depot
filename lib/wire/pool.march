@@ -343,22 +343,34 @@ mod Pool do
 
   -- ---- Pool actor ----
   -- State fields (alphabetical order for actor_get_int indexing):
-  --   0: closed       : Bool
-  --   1: config       : Option(PoolConfig)
-  --   2: id           : Int   (names the table; 0 until PoolInit)
-  --   3: next_wait_id : Int
-  --   4: slots        : Int   (max_size; 0 until PoolInit)
-  --   5: table        : Option(Vault(PoolSlot))
-  --   6: total        : Int   (open connections: idle + checked out)
-  --   7: waiters      : List(Waiter)
-  --   8: waiting      : Int   (length of waiters)
+  --    0: closed          : Bool
+  --    1: config          : Option(PoolConfig)
+  --    2: id              : Int   (names the table; 0 until PoolInit)
+  --    3: next_wait_id    : Int
+  --    4: slots           : Int   (max_size; 0 until PoolInit)
+  --    5: table           : Option(Vault(PoolSlot))
+  --    6: total           : Int   (open connections: idle + checked out)
+  --    7: waiters         : List(Int)  (waiting checkouts' ids, oldest first)
+  --    8: waiting         : Int   (length of waiters)
+  --    9: waiting_owed    : List((Int, Result(DbConn, String)))
+  --   10: waiting_replies : LinearMap(Int, Reply(Result(DbConn, String)))
+  -- The two new fields are named to sort after `waiting`, so the indices
+  -- read from outside (2, 4, 6, 8) are the ones they always were.
+  --
+  -- A checkout that has to wait is a typed call whose reply channel
+  -- (`Reply(Result(DbConn, String))`) the handler keeps: in
+  -- `waiting_replies`, keyed by the waiter's id. A reply channel is linear
+  -- and can only be kept in an actor state field, never in a closure or a
+  -- named record type, so the helpers below work on `PoolState` (everything
+  -- but the channels) and only DECIDE answers: answering waiter `id` with
+  -- `r` removes it from `waiters` and appends `(id, r)` to `waiting_owed`.
+  -- Every handler then hands its helpers' result to `settle`, which delivers
+  -- each owed answer on its waiter's channel, oldest first, and rebuilds the
+  -- actor's state. Between two messages `waiting_owed` is empty and
+  -- `waiting_replies` holds exactly the channels of `waiters`.
 
-  -- A checkout waiting for a connection: how to answer it (a closure over
-  -- its retained reply-ref, as stdlib NodeQueue holds one) and the id its
-  -- expiry timer names. Each waiter is answered exactly once, which
-  -- actor_reply_retain requires.
-  type Waiter = { id : Int, answer : Result(DbConn, String) -> Unit }
-
+  --- The pool actor's state, without the waiting checkouts' reply channels
+  --- (which only the actor's own state can hold).
   type PoolState = {
     closed : Bool,
     config : Option(PoolConfig),
@@ -367,21 +379,24 @@ mod Pool do
     slots : Int,
     table : Option(Vault(PoolSlot)),
     total : Int,
-    waiters : List(Waiter),
-    waiting : Int
+    waiters : List(Int),
+    waiting : Int,
+    waiting_owed : List((Int, Result(DbConn, String)))
   }
 
   actor Pool do
     state {
-      closed       : Bool,
-      config       : Option(PoolConfig),
-      id           : Int,
-      next_wait_id : Int,
-      slots        : Int,
-      table        : Option(Vault(PoolSlot)),
-      total        : Int,
-      waiters      : List(Waiter),
-      waiting      : Int
+      closed          : Bool,
+      config          : Option(PoolConfig),
+      id              : Int,
+      next_wait_id    : Int,
+      slots           : Int,
+      table           : Option(Vault(PoolSlot)),
+      total           : Int,
+      waiters         : List(Int),
+      waiting         : Int,
+      waiting_owed    : List((Int, Result(DbConn, String))),
+      waiting_replies : LinearMap(Int, Reply(Result(DbConn, String)))
     }
     init {
       closed: false,
@@ -392,65 +407,66 @@ mod Pool do
       table: None,
       total: 0,
       waiters: Nil,
-      waiting: 0
+      waiting: 0,
+      waiting_owed: Nil,
+      waiting_replies: LinearMap.empty_int()
     }
 
     -- Initialises the pool with a config and pre-connects min_size connections.
     on PoolInit(cfg : PoolConfig) do
-      handle_pool_init(state, cfg)
+      settle(state.waiting_replies, handle_pool_init(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting), cfg))
     end
 
-    -- A checkout that found no idle connection on the caller's side.
-    -- actor_call reads only the tag from the message; reply_to is injected by
-    -- the runtime as field[0], so the handler receives it here as a parameter.
-    -- Replies Ok(conn) or Err(reason). When all max_size connections are
-    -- checked out it doesn't reply yet: the checkout joins the waiters, and
-    -- gets the next connection checked in or discarded, or "no connection
-    -- available" when its WaitExpired timer fires.
-    on Checkout(reply_to) do
-      let result = handle_checkout(state)
-      -- Bind the new state to a local before returning it. A handler whose final
-      -- expression is a field projection (`result.new_state`) loses the state
-      -- update in compiled code (march bug; the interpreter is correct), so every
-      -- checkout left idle/checked_out unchanged and handed out already-owned
-      -- connections, corrupting the heap on first use.
+    -- A checkout that found no idle connection on the caller's side (a
+    -- typed call: `actor_call(pool, Checkout, t)`). Answers Ok(conn) or
+    -- Err(reason). When all max_size connections are checked out it doesn't
+    -- answer yet: the checkout joins the waiters, its channel kept in
+    -- `waiting_replies`, and gets the next connection checked in or
+    -- discarded, or "no connection available" when its WaitExpired timer
+    -- fires.
+    on Checkout(reply_to : Reply(Result(DbConn, String))) do
+      let result = handle_checkout(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting))
       let new_state = result.new_state
       match result.conn do
-      Err("exhausted") -> enqueue_waiter(new_state, reply_to, self())
-      reply -> do
-        let _ = actor_reply_untyped(reply_to, reply)
-        new_state
-      end
+      Err("exhausted") ->
+        match LinearMap.put(state.waiting_replies, new_state.next_wait_id, reply_to) do
+        (displaced, replies) ->
+          release(displaced)
+          settle(replies, enqueue_waiter(new_state, self()))
+        end
+      reply ->
+        Actor.reply(reply_to, reply)
+        settle(state.waiting_replies, new_state)
       end
     end
 
     -- Like Checkout, but a full pool replies "no connection available" at once.
-    on TryCheckout(reply_to) do
-      let result = handle_checkout(state)
+    on TryCheckout(reply_to : Reply(Result(DbConn, String))) do
+      let result = handle_checkout(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting))
       let new_state = result.new_state
       let reply =
         match result.conn do
         Err("exhausted") -> Err("no connection available")
         other -> other
         end
-      let _ = actor_reply_untyped(reply_to, reply)
-      new_state
+      Actor.reply(reply_to, reply)
+      settle(state.waiting_replies, new_state)
     end
 
     -- A waiting checkout's time is up, unless it was served already.
     on WaitExpired(id : Int) do
-      expire_waiter(state, id)
+      settle(state.waiting_replies, expire_waiter(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting), id))
     end
 
     -- Returns a connection the caller could not park in a slot itself.
     on Checkin(conn : DbConn) do
-      handle_checkin(state, conn)
+      settle(state.waiting_replies, handle_checkin(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting), conn))
     end
 
     -- A connection was parked while checkouts were waiting (or after
     -- shutdown): hand idle connections to the waiters.
     on Poke() do
-      handle_poke(state)
+      settle(state.waiting_replies, handle_poke(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting)))
     end
 
     -- A checked-out connection the caller closed instead of returning (it
@@ -458,17 +474,90 @@ mod Pool do
     -- connection in its place; otherwise the next checkout that finds no
     -- idle connection connects one.
     on Discarded() do
-      handle_discarded(state)
+      settle(state.waiting_replies, handle_discarded(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting)))
     end
 
     -- Pings all idle connections and replenishes to min_size.
     on PoolPing() do
-      handle_ping(state)
+      settle(state.waiting_replies, handle_ping(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting)))
     end
 
     -- Closes all idle connections and turns away every waiting checkout.
     on Shutdown() do
-      handle_shutdown(state)
+      settle(state.waiting_replies, handle_shutdown(core(state.closed, state.config, state.id, state.next_wait_id, state.slots, state.table, state.total, state.waiters, state.waiting)))
+    end
+  end
+
+  -- The actor's state without its reply channels, for the helpers. Built
+  -- from the fields one by one: passing the whole state would consume its
+  -- linear `waiting_replies` too. `waiting_owed` is always empty between
+  -- messages (`settle` delivers every owed answer).
+  pfn core(closed : Bool, config : Option(PoolConfig), id : Int, next_wait_id : Int, slots : Int,
+           table : Option(Vault(PoolSlot)), total : Int, waiters : List(Int), waiting : Int) : PoolState do
+    {
+      closed: closed,
+      config: config,
+      id: id,
+      next_wait_id: next_wait_id,
+      slots: slots,
+      table: table,
+      total: total,
+      waiters: waiters,
+      waiting: waiting,
+      waiting_owed: Nil
+    }
+  end
+
+  -- Delivers the answers `p`'s helpers decided (`waiting_owed`), oldest
+  -- first, each on its waiter's channel, and gives the actor its next state.
+  pfn settle(replies : LinearMap(Int, Reply(Result(DbConn, String))), p : PoolState) do
+    match p.waiting_owed do
+    Nil ->
+      {
+        closed: p.closed,
+        config: p.config,
+        id: p.id,
+        next_wait_id: p.next_wait_id,
+        slots: p.slots,
+        table: p.table,
+        total: p.total,
+        waiters: p.waiters,
+        waiting: p.waiting,
+        waiting_owed: Nil,
+        waiting_replies: replies
+      }
+    Cons((id, r), rest) ->
+      match LinearMap.take(replies, id) do
+      (caller, replies2) ->
+        settle(replies2, deliver(caller, r, { p with waiting_owed: rest }))
+      end
+    end
+  end
+
+  -- Answers one waiter. Every waiter has a channel, so `None` does not
+  -- happen; if it did, a connection meant for nobody is closed rather than
+  -- lost.
+  pfn deliver(caller : Option(Reply(Result(DbConn, String))), r : Result(DbConn, String), p : PoolState) : PoolState do
+    match caller do
+    Some(reply_to) ->
+      Actor.reply(reply_to, r)
+      p
+    None ->
+      match r do
+      Ok(conn) ->
+        let _ = Db.close(conn)
+        { p with total: p.total - 1 }
+      Err(_) -> p
+      end
+    end
+  end
+
+  -- A waiter's id is fresh (`next_wait_id`), so `LinearMap.put` displaces
+  -- nothing; a channel it did displace would otherwise never be answered.
+  pfn release(displaced : Option(Reply(Result(DbConn, String)))) : Unit do
+    match displaced do
+    Some(r) -> Actor.abandon(r, "replaced")
+    None -> ()
     end
   end
 
@@ -525,33 +614,39 @@ mod Pool do
     state
   end
 
+  -- Decides answer `r` for the waiter `id` (`rest` is the line without
+  -- it): `settle` delivers it once the handler's helpers are done.
+  fn answer(state : PoolState, id : Int, rest : List(Int), r) do
+    {
+      state with
+      waiters: rest,
+      waiting: state.waiting - 1,
+      waiting_owed: List.append(state.waiting_owed, [(id, r)])
+    }
+  end
+
   -- Hands idle connections to waiters, oldest first, while there are both.
   fn serve_waiters(state : PoolState) do
     match state.waiters do
     Nil -> sync_waiting_flag(state)
-    Cons(w, rest) -> do
+    Cons(id, rest) -> do
       match state_take_idle(state) do
       None -> state
-      Some(conn) -> do
-        let _ = answer(w, Ok(conn))
-        serve_waiters({ state with waiters: rest, waiting: state.waiting - 1 })
-      end
+      Some(conn) -> serve_waiters(answer(state, id, rest, Ok(conn)))
       end
     end
     end
   end
 
-  fn enqueue_waiter(state : PoolState, reply_to, me) do
+  -- Puts a checkout at the back of the line, as waiter `next_wait_id` (the
+  -- handler has already kept its reply channel under that id).
+  fn enqueue_waiter(state : PoolState, me) do
     let id = state.next_wait_id
     let _ = actor_send_after(me, WaitExpired(id), wait_ms())
-    -- The reply-ref is freed with the message unless retained; answering it
-    -- on a later turn would then be a use-after-free.
-    let r = actor_reply_retain(reply_to)
-    let w = { id: id, answer: fn reply -> actor_reply_untyped(r, reply) }
     let queued = {
       state with
       next_wait_id: id + 1,
-      waiters: List.append(state.waiters, [w]),
+      waiters: List.append(state.waiters, [id]),
       waiting: state.waiting + 1
     }
     -- Flag first, look second: a connection parked before the flag was set
@@ -560,13 +655,11 @@ mod Pool do
   end
 
   fn expire_waiter(state : PoolState, id : Int) do
-    match List.find(state.waiters, fn w -> w.id == id) do
-    None -> state
-    Some(w) -> do
-      let _ = answer(w, Err("no connection available"))
-      let rest = List.filter(state.waiters, fn x -> x.id != id)
-      sync_waiting_flag({ state with waiters: rest, waiting: state.waiting - 1 })
-    end
+    if List.member(state.waiters, id) do
+      let rest = List.filter(state.waiters, fn x -> x != id)
+      sync_waiting_flag(answer(state, id, rest, Err("no connection available")))
+    else
+      state
     end
   end
 
@@ -578,11 +671,9 @@ mod Pool do
       end
     else
       match state.waiters do
-      Cons(w, rest) -> do
+      Cons(id, rest) ->
         -- Handed straight on: it stays checked out, now by the waiter.
-        let _ = answer(w, Ok(conn))
-        sync_waiting_flag({ state with waiters: rest, waiting: state.waiting - 1 })
-      end
+        sync_waiting_flag(answer(state, id, rest, Ok(conn)))
       Nil -> state_park(state, conn)
       end
     end
@@ -611,20 +702,16 @@ mod Pool do
   fn handle_discarded(state : PoolState) do
     let fewer = { state with total: state.total - 1 }
     match (fewer.waiters, fewer.config) do
-    (Cons(w, rest), Some(cfg)) ->
+    (Cons(id, rest), Some(cfg)) ->
       if fewer.closed do
         fewer
       else
         match open_conn(cfg.conn_config) do
-        Ok(new_conn) -> do
+        Ok(new_conn) ->
           -- The new connection takes the discarded one's place.
-          let _ = answer(w, Ok(new_conn))
-          sync_waiting_flag({ fewer with waiters: rest, waiting: fewer.waiting - 1, total: fewer.total + 1 })
-        end
-        Err(e) -> do
-          let _ = answer(w, Err("connect failed: " ++ e))
-          sync_waiting_flag({ fewer with waiters: rest, waiting: fewer.waiting - 1 })
-        end
+          sync_waiting_flag(answer({ fewer with total: fewer.total + 1 }, id, rest, Ok(new_conn)))
+        Err(e) ->
+          sync_waiting_flag(answer(fewer, id, rest, Err("connect failed: " ++ e)))
         end
       end
     _ -> fewer
@@ -652,23 +739,14 @@ mod Pool do
 
   fn handle_shutdown(state : PoolState) do
     let closing = sync_waiting_flag({ state with closed: true })
-    let drained = drain_idle(closing)
-    let _ = refuse_waiters(drained.waiters)
-    { drained with waiters: Nil, waiting: 0 }
+    refuse_waiters(drain_idle(closing))
   end
 
-  fn answer(w : Waiter, reply) do
-    let f = w.answer
-    f(reply)
-  end
-
-  fn refuse_waiters(waiters) do
-    match waiters do
-    Nil -> ()
-    Cons(w, rest) -> do
-      let _ = answer(w, Err("pool shut down"))
-      refuse_waiters(rest)
-    end
+  -- Every waiter, oldest first, is answered "pool shut down".
+  fn refuse_waiters(state : PoolState) do
+    match state.waiters do
+    Nil -> state
+    Cons(id, rest) -> refuse_waiters(answer(state, id, rest, Err("pool shut down")))
     end
   end
 
@@ -764,7 +842,7 @@ mod Pool do
   fn checkout_from(pool, found) do
     match take_from(pool, found) do
     Some(conn) -> Ok(conn)
-    None -> call_pool(fn () -> actor_call_untyped(pool, Checkout(0), call_timeout_ms()))
+    None -> call_pool(fn () -> actor_call(pool, Checkout, call_timeout_ms()))
     end
   end
 
@@ -827,14 +905,13 @@ mod Pool do
   fn try_checkout(pool) do
     match fast_checkout(pool) do
     Some(conn) -> Ok(conn)
-    None -> call_pool(fn () -> actor_call_untyped(pool, TryCheckout(0), 5000))
+    None -> call_pool(fn () -> actor_call(pool, TryCheckout, 5000))
     end
   end
 
-  -- Runs one request to the pool actor in a task, so the caller blocks until
-  -- the actor answers. `Checkout(0)` passes typechecking (Checkout is 1-arg
-  -- from the handler definition); the runtime reads only the tag and discards
-  -- all fields, injecting reply_to itself as field[0].
+  -- Runs one typed call to the pool actor in a task, so the caller blocks
+  -- until the actor answers. The call names the handler's constructor with
+  -- the reply channel left out (`Checkout`); the runtime supplies it.
   fn call_pool(call) do
     let t =
       Authority.must(Task.async(fn () ->
