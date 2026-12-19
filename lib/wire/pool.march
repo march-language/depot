@@ -418,7 +418,7 @@ mod Pool do
       match result.conn do
       Err("exhausted") -> enqueue_waiter(new_state, reply_to, self())
       reply -> do
-        let _ = actor_reply(reply_to, reply)
+        let _ = actor_reply_untyped(reply_to, reply)
         new_state
       end
       end
@@ -433,7 +433,7 @@ mod Pool do
         Err("exhausted") -> Err("no connection available")
         other -> other
         end
-      let _ = actor_reply(reply_to, reply)
+      let _ = actor_reply_untyped(reply_to, reply)
       new_state
     end
 
@@ -547,7 +547,7 @@ mod Pool do
     -- The reply-ref is freed with the message unless retained; answering it
     -- on a later turn would then be a use-after-free.
     let r = actor_reply_retain(reply_to)
-    let w = { id: id, answer: fn reply -> actor_reply(r, reply) }
+    let w = { id: id, answer: fn reply -> actor_reply_untyped(r, reply) }
     let queued = {
       state with
       next_wait_id: id + 1,
@@ -764,7 +764,7 @@ mod Pool do
   fn checkout_from(pool, found) do
     match take_from(pool, found) do
     Some(conn) -> Ok(conn)
-    None -> call_pool(fn () -> actor_call(pool, Checkout(0), call_timeout_ms()))
+    None -> call_pool(fn () -> actor_call_untyped(pool, Checkout(0), call_timeout_ms()))
     end
   end
 
@@ -827,7 +827,7 @@ mod Pool do
   fn try_checkout(pool) do
     match fast_checkout(pool) do
     Some(conn) -> Ok(conn)
-    None -> call_pool(fn () -> actor_call(pool, TryCheckout(0), 5000))
+    None -> call_pool(fn () -> actor_call_untyped(pool, TryCheckout(0), 5000))
     end
   end
 
