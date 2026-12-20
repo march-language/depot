@@ -58,7 +58,12 @@ pfn sqlite_table() : Vault(DbConn) do
   Authority.must(Vault.open("depot.dbrepo.sqlite"))
 end
 
-pfn pool_table() : Vault(Pid(PoolState)) do
+-- A pool's pid names the pool actor's state, spelled out: it holds the
+-- waiting checkouts' reply channels, which no named type may (see Pool).
+pfn pool_table() : Vault(Pid({ closed : Bool, config : Option(PoolConfig), id : Int, next_wait_id : Int, slots : Int,
+                               table : Option(Vault(PoolSlot)), total : Int, waiters : List(Int), waiting : Int,
+                               waiting_owed : List((Int, Result(DbConn, String))),
+                               waiting_replies : LinearMap(Int, Reply(Result(DbConn, String))) })) do
   Authority.must(Vault.open("depot.dbrepo.pool"))
 end
 
