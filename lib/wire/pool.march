@@ -485,7 +485,7 @@ mod Pool do
     default_checkout_wait_ms() + 3000
   end
 
-  fn state_take_idle(state : PoolState) do
+  fn state_take_idle(state : PoolState needs c) needs c do
     match state.table do
     None -> None
     Some(table) -> take_idle(table, state.slots)
@@ -494,7 +494,7 @@ mod Pool do
 
   -- Parks `conn` as idle. If it can't be (no table, or every slot full) the
   -- connection is closed and no longer counted.
-  fn state_park(state : PoolState, conn) do
+  fn state_park(state : PoolState needs c, conn) needs c do
     let parked =
       match state.table do
       None -> false
@@ -511,7 +511,7 @@ mod Pool do
   end
 
   -- Keeps the "w" flag in step with the queue (always set once closed).
-  fn sync_waiting_flag(state : PoolState) do
+  fn sync_waiting_flag(state : PoolState needs c) do
     let _ =
       match state.table do
       None -> ()
@@ -526,7 +526,7 @@ mod Pool do
   end
 
   -- Hands idle connections to waiters, oldest first, while there are both.
-  fn serve_waiters(state : PoolState) do
+  fn serve_waiters(state : PoolState needs c) needs c do
     match state.waiters do
     Nil -> sync_waiting_flag(state)
     Cons(w, rest) -> do
@@ -541,7 +541,7 @@ mod Pool do
     end
   end
 
-  fn enqueue_waiter(state : PoolState, reply_to, me) do
+  fn enqueue_waiter(state : PoolState needs c, reply_to, me) needs c do
     let id = state.next_wait_id
     let _ = actor_send_after(me, WaitExpired(id), wait_ms())
     -- The reply-ref is freed with the message unless retained; answering it
@@ -559,7 +559,7 @@ mod Pool do
     serve_waiters(sync_waiting_flag(queued))
   end
 
-  fn expire_waiter(state : PoolState, id : Int) do
+  fn expire_waiter(state : PoolState needs c, id : Int) needs c do
     match List.find(state.waiters, fn w -> w.id == id) do
     None -> state
     Some(w) -> do
@@ -570,7 +570,7 @@ mod Pool do
     end
   end
 
-  fn handle_checkin(state : PoolState, conn) do
+  fn handle_checkin(state : PoolState needs c, conn) needs c do
     if state.closed do
       do
         let _ = Db.close(conn)
@@ -588,7 +588,7 @@ mod Pool do
     end
   end
 
-  fn handle_poke(state : PoolState) do
+  fn handle_poke(state : PoolState needs c) needs c do
     if state.closed do
       drain_idle(state)
     else
@@ -597,7 +597,7 @@ mod Pool do
   end
 
   -- Closes every idle connection.
-  fn drain_idle(state : PoolState) do
+  fn drain_idle(state : PoolState needs c) needs c do
     match state.table do
     None -> state
     Some(table) -> do
@@ -608,7 +608,7 @@ mod Pool do
     end
   end
 
-  fn handle_discarded(state : PoolState) do
+  fn handle_discarded(state : PoolState needs c) needs c do
     let fewer = { state with total: state.total - 1 }
     match (fewer.waiters, fewer.config) do
     (Cons(w, rest), Some(cfg)) ->
@@ -631,7 +631,7 @@ mod Pool do
     end
   end
 
-  fn handle_ping(state : PoolState) do
+  fn handle_ping(state : PoolState needs c) needs c do
     match (state.table, state.config) do
     (Some(table), Some(cfg)) ->
       if state.closed do
@@ -650,14 +650,14 @@ mod Pool do
     end
   end
 
-  fn handle_shutdown(state : PoolState) do
+  fn handle_shutdown(state : PoolState needs c) needs c do
     let closing = sync_waiting_flag({ state with closed: true })
     let drained = drain_idle(closing)
     let _ = refuse_waiters(drained.waiters)
     { drained with waiters: Nil, waiting: 0 }
   end
 
-  fn answer(w : Waiter, reply) do
+  fn answer(w : Waiter needs c, reply) needs c do
     let f = w.answer
     f(reply)
   end
@@ -672,7 +672,7 @@ mod Pool do
     end
   end
 
-  fn handle_pool_init(state : PoolState, cfg : PoolConfig) do
+  fn handle_pool_init(state : PoolState needs c, cfg : PoolConfig) needs c do
     match state.config do
     Some(_) -> state
     None -> do
@@ -693,7 +693,7 @@ mod Pool do
   -- Returns {conn: Result(DbConn, String), new_state: PoolState}. The error is
   -- "exhausted" when every connection is checked out, so checkout can tell a
   -- full pool (worth waiting for) from a failure (not worth waiting for).
-  fn handle_checkout(state : PoolState) do
+  fn handle_checkout(state : PoolState needs c) needs c do
     if state.closed do
       { conn: Err("pool shut down"), new_state: state }
     else
