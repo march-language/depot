@@ -61,8 +61,16 @@ fn conn_key(conn) do
   end
 end
 
+-- `exec`, `exec_batch` and `query` are the only ways a statement reaches the
+-- database, so they emit the `Depot.Telemetry` events: one per round trip.
+
 --- Execute a parameterized SQL query (`$1`, `$2`, ... placeholders).
+--- Emits a `Depot.Telemetry.QueryEvent`.
 fn exec(conn, sql, params) do
+  Depot.Telemetry.instrument(sql, params, fn () -> exec_raw(conn, sql, params))
+end
+
+pfn exec_raw(conn, sql, params) do
   match conn do
   PostgresConn(c) -> Connection.exec_prepared(c, sql, params)
   SqliteConn(s)   -> s.exec(sql, params)
@@ -74,7 +82,14 @@ end
 --- per query, in order, as if each had been run with `exec`. On Postgres the
 --- queries are pipelined (see `Connection.exec_prepared_batch`); `Err` for the
 --- whole batch means the connection failed. SQLite runs them one by one.
+---
+--- Emits one `Depot.Telemetry.QueryEvent` for the whole batch, because it is
+--- one round trip. Its `sql` is the queries joined with `;\n`.
 fn exec_batch(conn, queries) do
+  Depot.Telemetry.instrument_batch(queries, fn () -> exec_batch_raw(conn, queries))
+end
+
+pfn exec_batch_raw(conn, queries) do
   match conn do
   PostgresConn(c) -> Connection.exec_prepared_batch(c, queries)
   SqliteConn(s)   -> Ok(List.map(queries, fn q -> match q do (sql, params) -> s.exec(sql, params) end))
@@ -82,7 +97,12 @@ fn exec_batch(conn, queries) do
 end
 
 --- Execute a simple (non-parameterized) SQL statement.
+--- Emits a `Depot.Telemetry.QueryEvent`.
 fn query(conn, sql) do
+  Depot.Telemetry.instrument(sql, Nil, fn () -> query_raw(conn, sql))
+end
+
+pfn query_raw(conn, sql) do
   match conn do
   PostgresConn(c) -> Connection.simple_query(c, sql)
   SqliteConn(s)   -> s.query(sql)
@@ -98,9 +118,9 @@ fn close(conn) do
   end
 end
 
---- Health-check ping.
+--- Health-check ping. The pool sends these, not the app, so it emits no event.
 fn ping(conn) do
-  query(conn, "SELECT 1")
+  query_raw(conn, "SELECT 1")
 end
 
 --- Return a string identifying the SQL dialect in use: "postgres" or "sqlite".

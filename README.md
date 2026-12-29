@@ -31,7 +31,7 @@ let adults =
 - **Test-friendly** — `Depot.Repo` is an in-memory store (backed by Vault), so
   unit tests need no database.
 - **Introspection** — `Depot.Explain` for `EXPLAIN` / `EXPLAIN ANALYZE`, and
-  `Depot.Telemetry` for query events.
+  `Depot.Telemetry` for an event on every statement, reads included.
 
 ## Installation
 

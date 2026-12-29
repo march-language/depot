@@ -1,0 +1,111 @@
+-- test/test_query_events.march
+-- Which statements emit a Depot.Telemetry event. SQLite in memory, so this
+-- needs no server; test_batch_live.march has the Postgres batch.
+
+mod TestQueryEvents do
+
+needs Ffi
+needs IO.Console
+needs IO.Foreign
+needs IO.NetConnect
+needs IO.Random
+needs IO.Mut
+
+import Db
+import Depot.Transaction
+import Message
+import Sqlite
+import Ast
+import MutationBuild
+import MutationExec
+
+fn seen() : Vault(List(String)) do
+  Authority.must(Vault.open("query_events_seen"))
+end
+
+fn line(ev) do
+  match ev do
+  QueryEvent(e) ->
+    let state = match e.error do
+      None      -> "ok"
+      Some(msg) -> if String.is_empty(msg) do "no message" else "error" end
+    end
+    e.sql ++ " | " ++ int_to_string(List.length(e.params)) ++ " | "
+      ++ int_to_string(e.row_count) ++ " | " ++ state
+  end
+end
+
+-- Runs `work` with a table of two rows and returns one line per event:
+-- the SQL, how many params, how many rows, and whether it failed.
+fn events_of(work) do
+  match Sqlite.open_conn(":memory:") do
+  Err(e) -> [e]
+  Ok(conn) ->
+    let _ = Db.query(conn, "CREATE TABLE t (id INTEGER, name TEXT)")
+    let _ = Db.query(conn, "INSERT INTO t VALUES (1, 'a'), (2, 'b')")
+    Vault.set(seen(), "lines", Nil)
+    Depot.Telemetry.clear()
+    Depot.Telemetry.attach("events", fn ev ->
+      Vault.update(seen(), "lines", fn old -> Cons(line(ev), old)))
+    work(conn)
+    Depot.Telemetry.clear()
+    List.reverse(Vault.get_or(seen(), "lines", Nil))
+  end
+end
+
+test "a read emits an event" do
+  let got = events_of(fn conn ->
+    let _ = Db.exec(conn, "SELECT id FROM t WHERE id > $1", [ParamText("0")])
+    let _ = Db.query(conn, "SELECT name FROM t")
+    ())
+  assert got == ["SELECT id FROM t WHERE id > $1 | 1 | 2 | ok", "SELECT name FROM t | 0 | 2 | ok"]
+end
+
+test "a failed query emits an event with the error" do
+  let got = events_of(fn conn ->
+    let _ = Db.exec(conn, "SELECT nope FROM t", Nil)
+    ())
+  assert got == ["SELECT nope FROM t | 0 | 0 | error"]
+end
+
+test "a write emits one event, not two" do
+  let got = events_of(fn conn ->
+    let _ = exec_insert(conn, insert_row(insert_cols(insert_into("t"), ["name"]), [PString("c")]))
+    ())
+  assert List.length(got) == 1
+end
+
+test "a transaction shows its BEGIN and COMMIT" do
+  let got = events_of(fn conn ->
+    let _ = Depot.Transaction.run(conn, fn c -> Db.query(c, "SELECT id FROM t"))
+    ())
+  assert got == ["BEGIN | 0 | 0 | ok", "SELECT id FROM t | 0 | 2 | ok", "COMMIT | 0 | 0 | ok"]
+end
+
+test "a batch emits one event for all of its queries" do
+  let got = events_of(fn conn ->
+    let _ = Db.exec_batch(conn, [
+      ("SELECT id FROM t WHERE id = $1", [ParamText("1")]),
+      ("SELECT id FROM t", Nil)])
+    let _ = Db.exec_batch(conn, Nil)
+    ())
+  assert List.length(got) == 1
+  assert String.starts_with(List.head(got), "SELECT id FROM t WHERE id = $1;\nSELECT id FROM t | 1 | ")
+  assert String.ends_with(List.head(got), " | ok")
+end
+
+test "a batch with a failed query reports its error" do
+  let got = events_of(fn conn ->
+    let _ = Db.exec_batch(conn, [("SELECT id FROM t", Nil), ("SELECT nope FROM t", Nil)])
+    ())
+  assert got == ["SELECT id FROM t;\nSELECT nope FROM t | 0 | 2 | error"]
+end
+
+test "a ping emits nothing" do
+  let got = events_of(fn conn ->
+    let _ = Db.ping(conn)
+    ())
+  assert got == Nil
+end
+
+end

@@ -246,4 +246,30 @@ test "Db.exec_batch pipelines on Postgres" do
   end
 end
 
+fn counts(ev) do
+  match ev do
+  QueryEvent(e) ->
+    int_to_string(List.length(e.params)) ++ " params, " ++ int_to_string(e.row_count) ++ " rows"
+  end
+end
+
+test "Db.exec_batch emits one event on Postgres, with every row counted" do
+  match cached_conn() do
+  Err(e) ->
+    let _ = println("connect: " ++ e)
+    assert false
+  Ok(conn) ->
+    let db = Db.from_postgres(conn)
+    let t : Vault(List(String)) = Authority.must(Vault.open("batch_events"))
+    Vault.set(t, "lines", Nil)
+    Depot.Telemetry.attach("batch", fn ev ->
+      Vault.update(t, "lines", fn old -> Cons(counts(ev), old)))
+    let r = Db.exec_batch(db, plus_ones(1, 4, Nil))
+    Depot.Telemetry.detach("batch")
+    let _ = Db.close(db)
+    let _ = assert cells(r) == "2,3,4,5"
+    assert Vault.get_or(t, "lines", Nil) == ["4 params, 4 rows"]
+  end
+end
+
 end -- mod TestBatchLive

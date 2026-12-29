@@ -1,9 +1,11 @@
 -- Depot.Telemetry: query-level observability hooks.
 --
--- A thin callback registry for observing every SQL query that passes
--- through Depot. Callers register a handler with `attach(name, fn)`;
--- every subsequent query emits a `QueryEvent` to every registered
--- handler. Handlers are invoked inside `__try_call_val`, so a panicking
+-- A thin callback registry for observing every SQL statement that Depot
+-- sends: reads, writes, migrations and transaction control (`BEGIN`,
+-- `COMMIT`, savepoints), but not the pool's health checks. `Db` emits the
+-- events, so code that calls `Db.exec` doesn't have to. Callers register a
+-- handler with `attach(name, fn)`; every subsequent statement emits a
+-- `QueryEvent` to every registered handler. Handlers are invoked inside `__try_call_val`, so a panicking
 -- handler is isolated — other handlers still fire and the calling
 -- query is unaffected.
 --
@@ -18,8 +20,8 @@
 --     IO.println(ev.sql ++ " (" ++ int_to_string(ev.duration_ms) ++ "ms)")
 --   end)
 --
---   -- ... later, inside a query-issuing function ...
---   Depot.Telemetry.instrument(sql, params, fn _ ->
+--   -- A query that goes around `Db` needs its own event:
+--   Depot.Telemetry.instrument(sql, params, fn () ->
 --     Connection.exec_prepared(conn, sql, params)
 --   )
 --
@@ -140,13 +142,21 @@ Wrap a query-running thunk with timing + event emission.
 
 Calls `thunk()`, measures wall-clock duration via `System.monotonic_time`,
 builds a `QueryEvent` from the result shape, emits it, and returns the
-original result unchanged.
+original result unchanged. With no handler attached it only calls `thunk()`.
 
-    Depot.Telemetry.instrument(sql, params, fn _ ->
-      Db.exec(conn, sql, params)
+`Db.exec` and `Db.query` already do this. Wrapping them again would emit two
+events, so use this only for a query that goes around `Db`:
+
+    Depot.Telemetry.instrument(sql, params, fn () ->
+      Connection.exec_prepared(conn, sql, params)
     )
 """
 fn instrument(sql, params, thunk) do
+  if Vault.size(registry()) == 0 do thunk()
+  else instrument_on(sql, params, thunk) end
+end
+
+pfn instrument_on(sql, params, thunk) do
   let t0 = System.monotonic_time()
   let result = thunk()
   let t1 = System.monotonic_time()
@@ -174,6 +184,56 @@ fn instrument(sql, params, thunk) do
     error: err_msg
   }))
   result
+end
+
+doc """
+Like `instrument`, for a batch that is one round trip. `queries` is a list of
+`(sql, params)`, and `thunk()` returns `Ok` of one result per query, or `Err`
+when the connection failed.
+
+Emits one event. `sql` is the queries joined with `;\n`, `params` is all of
+their params in order, and `row_count` is the total. `ok` is false if any query
+failed, and `error` is the first failure. An empty batch emits nothing.
+"""
+fn instrument_batch(queries, thunk) do
+  if List.is_empty(queries) || Vault.size(registry()) == 0 do thunk()
+  else
+    let t0 = System.monotonic_time()
+    let result = thunk()
+    let t1 = System.monotonic_time()
+    let row_count = match result do
+      Ok(rs) -> List.fold_left(rs, 0, fn (n, r) -> n + rows_in(r))
+      Err(_) -> 0
+    end
+    let error = match result do
+      Ok(rs)   -> first_error(rs)
+      Err(msg) -> Some(msg)
+    end
+    emit(QueryEvent({
+      sql: String.join(List.map(queries, fn q -> match q do (sql, _) -> sql end), ";\n"),
+      params: List.concat(List.map(queries, fn q -> match q do (_, params) -> params end)),
+      duration_ms: t1 - t0,
+      row_count: row_count,
+      ok: Option.is_none(error),
+      error: error
+    }))
+    result
+  end
+end
+
+pfn rows_in(result) do
+  match result do
+    Ok(r)  -> List.length(r.rows)
+    Err(_) -> 0
+  end
+end
+
+pfn first_error(results) do
+  match results do
+    Nil                 -> None
+    Cons(Err(msg), _)   -> Some(msg)
+    Cons(Ok(_), rest)   -> first_error(rest)
+  end
 end
 
 -- Build a `QueryEvent` from a completed `Connection.exec_prepared` /
